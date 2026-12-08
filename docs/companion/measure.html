@@ -135,7 +135,7 @@ ol{margin:6px 0 0;padding-left:20px;color:var(--muted);font-size:14px}
 </div>
 <canvas id="cv" style="display:none"></canvas>
 <script>
-const PAGE_VERSION='0.22';
+const PAGE_VERSION='0.23';
 const T={
  en:{needCon:'First connect (1) to the ESP.',camOnly:'Camera without Cast: it can show the picture on the ESP page (📡); a measurement needs Cast (2) first.',needCastRun:'A measurement needs Cast (2): Cast to the TV, then start again.',remCast:'On the TV: ',remNoCast:'no Cast session on the phone',lightOk:'room dark ✓',lightSome:'some light in the room',lightMuch:'TOO MUCH LIGHT in the room: the colours will not be right (best at night, lights off)',lightW:'room light',remKept:'Kept in slot %n',remTryOn:'correction on the strip (preview)',remTryOff:'back to your settings',remNoFit:'no correction from a measurement yet',trSatLo:'Less saturated',trSatHi:'More saturated',trSat:'saturation',tryKeep:'✓ Keep these values',tryReset:'Back to the calibration',keptOk:'✓ Kept on the ESP: the strip plays them now (and the ESP page shows the same).',resetOk:'✓ Back to slot %n, exactly as it was saved.',noRef:'No memory slot has been loaded on the ESP yet.',colNow:'In force on the ESP: slot %n «%s»',colMod:' · changed (sliders / brightness)',colSame:' · exactly as saved',colNone:'In force on the ESP: the strip settings (no memory slot loaded).',remOnMsg:'Remote control from the ESP: waiting for a command from the ESP page (Bridge & settings → Strip colour). Keep this screen on, the page in front.',remOffMsg:'Remote control off.',remOld:'The ESP firmware is older than v0.55: no remote control.',remNeed:'First connect (1).',trimP055:'Cast white first: the strip follows at once; − / + are small steps. The same four settings as on the ESP page (Strip colour), on top of what is in force; brightness = the strip brightness. «As now» = what plays now.',title:'colour measurement',intro:'Measurement only: it finds out how your strip and your TV really look on your wall, so the colour correction can be computed. Nothing is changed for good; at the end everything is as before. About 3 minutes.',
   i1:'Colours on the TV, the strip as it is now.',i2:'The same colours, the strip dark for a while (a preview, not saved).',i3:'The TV turns BLACK on purpose for about 50 s and the strip shows its own red, green, blue at 4 levels (this also teaches the page how your camera sees light).',mQuick:'Quick: 5 colours (about 2 min)',mFull:'Full: 11 colours (about 3.5 min)',
@@ -286,6 +286,7 @@ async function remDo(c,arg,what){
   // v0.20: «start» may bring the mode (quick / full); «cast» puts a colour or the fades video on the TV
   if(c==='start'&&(what==='quick'||what==='full'))$('mode').value=what;
   if(c==='cast'){if(!sess()){remLast=t('remNoCast');return;}await tryCast(what);remLast=t('remCast')+(what==='fades'?t('fadesName'):((T[L].cn||{})[what]||what));return;}
+  if((c==='lock'||c==='start')&&!sess()){remLast=t('remNoCast');mm(undefined,t('needCastRun'));return;}  // v0.23
   if(c==='lock'&&goState==='lock')doLock();else if(c==='start'&&goState==='start'){showPlace(null);run();}
   else if((c==='stop'||c==='cancel')&&running)stopRun();
   // v0.19: the correction from the ESP page - try it, back, keep it in a slot (no questions: the ESP page asked)
@@ -336,6 +337,7 @@ async function uploadResult(){if(!v055||!ESP)return;
   catch(e){data.notes.push('upload: '+e);}}
 // the lock: white on the TV, let the camera settle, lock, then darker until nothing clips
 async function doLock(){
+  if(!sess()){mm(undefined,t('needCastRun'));remLast=t('remNoCast');return;}  // v0.23: locking shows white on the TV (Cast)
   setGo('busy');mm('',t('mLocking'));
   try{
     try{await track.applyConstraints({advanced:[{exposureMode:'continuous',whiteBalanceMode:'continuous'}]});}catch(e){}
