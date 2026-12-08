@@ -129,6 +129,15 @@ struct Json {
     }
 };
 
+void eq_text(Json& j, const Totals& t) {  // v0.56: the file keeps seconds, flat r, g, b per LED
+    j.string("eq_since", t.eq_since);
+    std::vector<double> e;
+    e.reserve(t.leds.size() * 3);
+    for (const auto& l : t.leds)
+        for (double x : l.eq_s) e.push_back(x);
+    j.nums("eq_s", e, 0.01);
+}
+
 void totals_text(Json& j, const char* k, const Totals& t) {
     j.open(k);
     j.string("since", t.since);
@@ -150,6 +159,32 @@ void totals_text(Json& j, const char* k, const Totals& t) {
     v.clear();
     for (const auto& l : t.leds) v.push_back(t.stream_s > 0 ? l.level_s / t.stream_s : 0.0);
     j.nums("avg_level", v, 0.0001);
+    eq_text(j, t);
+    j.close();
+}
+
+// v0.56: what the page needs - the totals, the equivalent hours per LED and channel, the old mAh only as a mean
+void totals_page_text(Json& j, const char* k, const Totals& t) {
+    j.open(k);
+    j.string("since", t.since);
+    j.num("stream_s", t.stream_s, 0.1);
+    j.num("over_s", t.over_s, 0.1);
+    j.num("frames", static_cast<double>(t.frames));
+    j.num("frames_limited", static_cast<double>(t.frames_limited));
+    j.num("max_wanted_ma", t.max_wanted_ma, 1.0);
+    double sum = 0.0;
+    for (const auto& l : t.leds) sum += l.mah;
+    j.num("mah_mean", t.leds.empty() ? 0.0 : sum / t.leds.size(), 0.01);
+    std::vector<double> v;
+    v.reserve(t.leds.size());
+    for (const auto& l : t.leds) v.push_back(l.s_peak);
+    j.nums("s_peak", v, 1.0);
+    j.string("eq_since", t.eq_since);
+    std::vector<double> h;
+    h.reserve(t.leds.size() * 3);
+    for (const auto& l : t.leds)
+        for (double x : l.eq_s) h.push_back(x / 3600.0);
+    j.nums("eq_h", h, 0.0001);  // r, g, b of LED 1, then LED 2, ...
     j.close();
 }
 
@@ -192,6 +227,10 @@ Totals totals_from(const cJSON* o) {
         if (i < peak.size()) t.leds[i].s_peak = peak[i];
         if (i < avg.size()) t.leds[i].level_s = avg[i] * t.stream_s;
     }
+    t.eq_since = str(o, "eq_since");  // v0.56 (an older log: none, counting starts at the next frame)
+    const auto eq = nums(o, "eq_s");
+    for (size_t i = 0; i < n && 3 * i + 2 < eq.size(); ++i)
+        for (int c = 0; c < 3; ++c) t.leds[i].eq_s[c] = std::max(0.0, eq[3 * i + c]);
     return t;
 }
 
@@ -310,6 +349,11 @@ void Stats::add_frame(const std::vector<RGB8>& out, const color_pipeline::Settin
     if (all_.since.empty()) all_.since = now_text;
     if (since_.since.empty()) since_.since = now_text;
     const bool installed = !install_.since.empty();
+    // v0.56: «Χρήση LED» counts from the first frame of this version on (an empty time = the clock is unknown)
+    const std::string eq_now = now_text.empty() ? std::string("(χωρίς ώρα)") : now_text;
+    if (all_.eq_since.empty()) all_.eq_since = eq_now;
+    if (since_.eq_since.empty()) since_.eq_since = eq_now;
+    if (installed && install_.eq_since.empty()) install_.eq_since = eq_now;
     const size_t n = out.size();
     ensure_size(all_.leds, n);
     ensure_size(since_.leds, n);
@@ -350,8 +394,12 @@ void Stats::add_frame(const std::vector<RGB8>& out, const color_pipeline::Settin
     }
 
     const bool peaks_mode = std::string(info.limit_mode) == "peaks";
-    for (size_t i = 0; i < n; ++i) {
-        const RGB8& c = out[i];
+    // v0.56: the dt since the previous frame is the time the PREVIOUS colours were on the strip; charge those
+    // (v0.23-v0.55 charged the new frame's colours with it). The first frame after a pause: dt is 0 anyway.
+    // Nothing known before the first frame (or after a change of the LED count): no colour is charged then.
+    const bool have_prev = prev_.size() == n;
+    for (size_t i = 0; i < n && have_prev; ++i) {
+        const RGB8& c = prev_[i];
         const double level = (double(c.r) + double(c.g) + double(c.b)) / (3.0 * 255.0);
         const double ma = color_pipeline::led_current_ma(c, s);  // v0.33: the limiter's own model
         const double mah = ma * dt / 3600.0;
@@ -364,6 +412,9 @@ void Stats::add_frame(const std::vector<RGB8>& out, const color_pipeline::Settin
             l.level_s += level * dt;
             if (hot) l.s_hot += dt;
             if (peak) l.s_peak += dt;
+            l.eq_s[0] += c.r / 255.0 * dt;  // v0.56
+            l.eq_s[1] += c.g / 255.0 * dt;
+            l.eq_s[2] += c.b / 255.0 * dt;
         }
         if (day) {
             day->mah_total += mah;
@@ -403,6 +454,7 @@ void Stats::add_frame(const std::vector<RGB8>& out, const color_pipeline::Settin
             e.min_scale = info.min_scale;
         }
     }
+    prev_ = out;
     dirty_ = true;
 
     if (save && t - last_save_epoch_ >= kSaveEveryS) {
@@ -429,6 +481,7 @@ void Stats::reset_since(double epoch_s) {
     size_t n = since_.leds.size();
     since_ = Totals{};
     since_.since = local_time(epoch_s);
+    since_.eq_since = since_.since;  // v0.56
     since_.leds.resize(n);
     save_locked();
 }
@@ -439,6 +492,7 @@ void Stats::reset_install(double epoch_s) {
     install_ = Totals{};
     install_.since = local_time(epoch_s);
     if (install_.since.empty()) install_.since = "(χωρίς ώρα)";  // marked, but the device does not know the time
+    install_.eq_since = install_.since;  // v0.56
     install_.leds.resize(n);
     save_locked();
 }
@@ -452,9 +506,9 @@ bool Stats::save_locked() {
     if (!storage_.save) return true;
     // the file: the same text without the page-only parts
     Json j;
-    j.s.reserve(4096);
+    j.s.reserve(8192);  // v0.56: the eq_s add ~1.1 KB per set (~7 KB on the ESP); one block
     j.s += '{';
-    j.num("version", 2);
+    j.num("version", 3);  // v0.56: + eq_s / eq_since
     totals_text(j, "all_time", all_);
     totals_text(j, "since_reset", since_);
     totals_text(j, "since_install", install_);
@@ -481,16 +535,17 @@ bool Stats::save_locked() {
 std::string Stats::to_json_text(double epoch_s, bool for_file) const {
     std::lock_guard<std::mutex> lk(mu_);
     Json j;
-    j.s.reserve(6144);
+    j.s.reserve(10240);  // v0.55: ~8 KB with the PIN (episodes, days); one block, no regrowth (2026-11-23 panics)
     j.s += '{';
     j.boolean("available", true);
     j.string("now", local_time(epoch_s));
     j.boolean("clock_ok", epoch_s >= kMinValidEpoch);
     j.num("hot_level", kHotLevel);
     j.num("episode_gap_s", kEpisodeGapS);
-    totals_text(j, "all_time", all_);
-    totals_text(j, "since_reset", since_);
-    totals_text(j, "since_install", install_);
+    // v0.56: the page gets the equivalent hours and only a mean of the old mAh (smaller than v0.55's 4 arrays x 3)
+    totals_page_text(j, "all_time", all_);
+    totals_page_text(j, "since_reset", since_);
+    totals_page_text(j, "since_install", install_);
     j.boolean("installed", !install_.since.empty());
     j.array("days", days_, [&](const Day& d) {
         j.open(nullptr);
@@ -515,20 +570,11 @@ std::string Stats::to_json_text(double epoch_s, bool for_file) const {
             episode_text(j, e);
         }
     });
-    // v0.33 / v0.41: what the wear-aware limiter (setting wear_strength) sees: 0 = among the
-    // least-used LEDs, 1 = kWearFullSpread of the mean (or more) above them. From the mAh
-    // SINCE THE STRIP WAS MOUNTED (since_install), smoothed over 5 LEDs; empty until marked.
-    {
-        std::vector<double> mah;
-        for (const auto& l : install_.leds) mah.push_back(l.mah);
-        const std::vector<double> wear =
-            install_.since.empty() ? std::vector<double>() : color_pipeline::wear_from_mah(mah, static_cast<int>(mah.size()));
-        j.nums("wear", wear, 0.001);
-    }
-    j.string("wear_note",
-             "wear = mAh per LED since the strip was marked as mounted, relative to the least-used LEDs (0..1); "
-             "empty until «Η ταινία τοποθετήθηκε» is pressed");
-    j.string("note", "estimates from the limiter's current model (mA per LED setting), not measurements");
+    // v0.56 (the wear answer of 2026-11-24): no «wear» on the page any more - it magnified a few % of spread;
+    // the wear-aware limiter (wear_strength, off) still reads install_mah() inside
+    j.num("eq_min_hours", 10.0);  // the page shows the spread only from 10 equivalent hours per channel on
+    j.string("note", "equivalent full-on hours per channel from the PWM values sent (after every correction), not a wear "
+                     "measurement and not a life estimate; mah_mean = the old estimate (v0.23-v0.55)");
     j.s += '}';
     return j.s;
 }

@@ -20,7 +20,7 @@ mkdir -p "$D/state"
 [ -x "$T/sender" ] || g++ -std=c++17 "$T/sender.cpp" -o "$T/sender" -lmbedtls -lmbedx509 -lmbedcrypto || exit 1
 start_sim
 
-check "fade_in_ms 800 / fade_out_ms 1500 by default" "[ \"\$(curl -s $H/ambi/api/settings/strip | js 'd[\"settings\"][\"fade_in_ms\"],d[\"settings\"][\"fade_out_ms\"]')\" = '800 1500' ]"
+check "fade_in_ms 800 / fade_out_ms 800 by default (v0.72; was 1500)" "[ \"\$(curl -s $H/ambi/api/settings/strip | js 'd[\"settings\"][\"fade_in_ms\"],d[\"settings\"][\"fade_out_ms\"]')\" = '800 800' ]"
 check "fade_in_ms 20000 -> clamped to 10000 (as the ESP does for every strip setting)" "[ \"\$(curl -s -XPOST -d '{\"fade_in_ms\":20000}' $H/ambi/api/settings/strip | js 'd[\"settings\"][\"fade_in_ms\"]')\" = 10000 ]"
 curl -s -XPOST -d '{"fade_in_ms":1500}' $H/ambi/api/settings/strip > /dev/null
 check "fade_in_ms saved (1500)" "[ \"\$(curl -s $H/ambi/api/settings/strip | js 'd[\"settings\"][\"fade_in_ms\"]')\" = 1500 ]"

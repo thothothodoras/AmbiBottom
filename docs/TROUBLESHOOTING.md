@@ -108,6 +108,21 @@ measured on the TV — the banner is built on that reading.]
 If the banner shows but the strip follows the TV anyway, the reading of the
 TV's code was wrong for your TV: please report it.
 
+### "Lamp commands" (orange Hue dot on the ESP page)
+
+The same lock, without a failed handshake: when a running stream is **lost**
+(the board lost power or restarted, or got a firmware update, while the TV
+was streaming), the TV's Hue service remembers the failure and from then on
+drives the lamps with single Hue commands instead of the stream, until the TV
+restarts (`PostALState.mIsDtlsFail` in the TV app: it is reset only when the
+service starts). Standby and Ambilight+hue off / on do not clear it.
+
+Since v0.72 the strip **follows those commands** (about 1-2 updates a second
+per lamp instead of 25, brightness mapped to the stream's scale), so it does
+not go dark. To get the stream back, **restart the TV** (unplug it for a few
+seconds, or `adb reboot`). To avoid it: update or restart the board while the
+TV is off.
+
 ---
 
 ## 4. Other things that look similar

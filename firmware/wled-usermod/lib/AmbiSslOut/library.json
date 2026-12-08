@@ -1,0 +1,10 @@
+{
+  "name": "AmbiSslOut",
+  "version": "2.28.7",
+  "description": "AmbiBottom: the TLS layer of mbedTLS 2.28.7 (ESP-IDF v4.4.7 copy) built with a 2 KB outgoing record buffer instead of 16 KB; replaces the same objects of the framework's libmbedtls_2.a at link time. Apache-2.0 (see LICENSE).",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "flags": ["-DMBEDTLS_USER_CONFIG_FILE=\\\"ambi_ssl_out.h\\\"", "-Wno-unused-function"]
+  }
+}

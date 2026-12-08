@@ -39,6 +39,7 @@
 namespace {
 
 std::string g_dir;
+std::string g_cam;  // v0.61: the last camera thumbnail (the usermod keeps it in RAM)
 std::mutex g_leds_mu;
 std::vector<ambi_bottom::Rgb> g_leds;
 bool g_released = false;
@@ -54,6 +55,10 @@ struct SimDevice {
     bool ntp = false;
     std::string hue_only_ip;  // v0.42
     bool demo_enabled = true;  // v0.43 (the firmware's default is off; the tests use the demo)
+    bool intro_on = true;      // v0.76
+    int intro_delay_ds = 115;  // v0.77: tenths of a second, as the usermod
+    int intro_level_pct = 100;  // v0.78
+    int intro_len_ds = 165;     // v0.80
 };
 SimDevice g_sim_dev;
 
@@ -195,6 +200,7 @@ int main(int argc, char** argv) {
     };
     ambi_bottom::Config config;
     config.ip = "127.0.0.1";
+    config.first_install_profile = std::getenv("AMBI_SIM_PROFILE") != nullptr;  // v0.74.1: off for the older tests
     config.http_port = static_cast<uint16_t>(http_port);
     config.stream_port = static_cast<uint16_t>(std::atoi(argv[3]));
     config.lamps = argc > 4 ? std::atoi(argv[4]) : 3;
@@ -202,12 +208,25 @@ int main(int argc, char** argv) {
     ambi_bottom::StripConfig strip;
     app.set_strip(strip);
 
+    // v0.76: AMBI_SIM_POWER_ON=<s> = start as after a power-on: Start, then the boot intro after <s> seconds
+    // v0.78: with the power-on white before / after; AMBI_SIM_WHITE_AFTER=<s> shortens the white's 2 min (tests)
+    if (const char* wa = std::getenv("AMBI_SIM_WHITE_AFTER")) app.set_intro_white_after(std::atof(wa));
+    if (const char* il = std::getenv("AMBI_SIM_INTRO_LEN")) {  // v0.80: as the usermod applies its setting at start
+        app.set_intro_length(std::atof(il));
+        g_sim_dev.intro_len_ds = (int)std::lround(std::atof(il) * 10.0);
+    }
+    if (const char* po = std::getenv("AMBI_SIM_POWER_ON")) {
+        app.set_running(true);
+        app.start_intro(std::atof(po), true);
+    }
     std::thread([&app] { app.run_dtls(); }).detach();
     std::thread([&app] { app.run_jointspace(); }).detach();  // v0.37
     std::thread([&app] {  // the usermod's loop(): every 20 ms
         std::vector<ambi_bottom::Rgb> leds;
+        int n = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (++n % 50 == 0) app.housekeeping(now_s());  // v0.73: once a second, as the usermod
             bool release = false;
             const bool show = app.poll_leds(now_s(), leds, &release);
             std::lock_guard<std::mutex> lk(g_leds_mu);
@@ -278,7 +297,9 @@ int main(int argc, char** argv) {
                 const size_t q = target.find("st=");
                 const std::string st = q == std::string::npos ? "ssdp:all" : target.substr(q + 3);
                 std::string out;
-                for (const auto& r : app.ssdp_replies("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nST: " + st + "\r\n\r\n")) out += r + "----\n";
+                const auto rs = app.ssdp_replies("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nST: " + st + "\r\n\r\n");
+                for (const auto& r : rs) out += r + "----\n";
+                app.note_asker("127.0.0.1", "ssdp", st, "sim/1.0", !rs.empty());  // v0.52: as the usermod does
                 out += "==== notify\n";
                 for (const auto& r : app.ssdp_notifies()) out += r + "----\n";
                 reply(fd, 200, "text/plain", out);
@@ -345,7 +366,9 @@ int main(int argc, char** argv) {
                           "\"udp_sync_recv\":false,\"cfg_needs_pin\":true}");
                 } else if (sub.rfind("/capture", 0) == 0 && method == "GET") {  // v0.44 (?from=N)
                     const size_t q = target.find("from=");
-                    reply(fd, 200, "application/json", app.capture_json(q == std::string::npos ? 0 : std::strtoul(target.c_str() + q + 5, nullptr, 10)));
+                    const unsigned long from = q == std::string::npos ? 0 : std::strtoul(target.c_str() + q + 5, nullptr, 10);
+                    if (target.find("fmt=bin") != std::string::npos) reply(fd, 200, "application/octet-stream", app.capture_bin(from));  // v0.65
+                    else reply(fd, 200, "application/json", app.capture_json(from));
                 } else if (sub == "/capture" && method == "POST") {
                     if (body.find("\"on\":true") != std::string::npos) app.capture(true);
                     else if (body.find("\"on\":false") != std::string::npos) app.capture(false);
@@ -383,6 +406,12 @@ int main(int argc, char** argv) {
                           ",\"wled_ma_max\":" + std::to_string((int)strip.budget_ma) + ",\"wled_ma_per_led\":" +
                           std::to_string((int)strip.ma_per_led) + ",\"uptime_s\":" + std::to_string(up + 600) +
                           ",\"demo_enabled\":" + (g_sim_dev.demo_enabled ? "true" : "false") +
+                          ",\"intro_on\":" + (g_sim_dev.intro_on ? "true" : "false") +
+                          ",\"intro_level_pct\":" + std::to_string(g_sim_dev.intro_level_pct) +
+                          ",\"intro_len_s\":" + std::to_string(g_sim_dev.intro_len_ds / 10) +
+                          (g_sim_dev.intro_len_ds % 10 ? "." + std::to_string(g_sim_dev.intro_len_ds % 10) : std::string()) +
+                          ",\"intro_delay_s\":" + std::to_string(g_sim_dev.intro_delay_ds / 10) +
+                          (g_sim_dev.intro_delay_ds % 10 ? "." + std::to_string(g_sim_dev.intro_delay_ds % 10) : std::string()) +
                           ",\"night_on\":" + (app.night().on ? "true" : "false") + ",\"night_from\":" + std::to_string(app.night().from_h) +
                           ",\"esp_ma\":" + std::to_string((int)strip.esp_ma) + ",\"night_to\":" + std::to_string(app.night().to_h) + ",\"night_pct\":" + std::to_string(app.night().pct) + ",\"tz\":" + std::to_string(g_sim_dev.tz) + ",\"ntp\":" + (g_sim_dev.ntp ? "true" : "false") +
                           ",\"time_ok\":true,\"time\":\"2026-11-19 18:00\"}");
@@ -390,7 +419,14 @@ int main(int argc, char** argv) {
                     const double len = json_number(body, "wled_length", g_sim_dev.length);
                     const double pin = json_number(body, "pin", g_sim_dev.pin);
                     const double lamps = json_number(body, "lamps", g_sim_dev.lamps);
+                    const double intro_d = json_number(body, "intro_delay_s", g_sim_dev.intro_delay_ds / 10.0);
+                    const double intro_l = json_number(body, "intro_level_pct", g_sim_dev.intro_level_pct);  // v0.78
+                    const double intro_n = json_number(body, "intro_len_s", g_sim_dev.intro_len_ds / 10.0);  // v0.80
                     if (len < 1 || len > 1000) reply(fd, 422, "application/json", "{\"error\":\"wled_length_out_of_range\"}");
+                    else if (!(intro_d >= 0.0 && intro_d <= 40.0)) reply(fd, 422, "application/json", "{\"error\":\"intro_delay_0_40\"}");
+                    else if (intro_l < 50 || intro_l > 300 || intro_l != std::floor(intro_l))
+                        reply(fd, 422, "application/json", "{\"error\":\"intro_level_50_300\"}");
+                    else if (!(intro_n >= 13.0 && intro_n <= 20.0)) reply(fd, 422, "application/json", "{\"error\":\"intro_len_13_20\"}");
                     else if (pin != 1 && pin != 2 && (pin < 5 || pin > 8) && pin != 38 && pin != 39)
                         reply(fd, 422, "application/json", "{\"error\":\"pin_not_allowed\"}");
                     else if (lamps != 3 && lamps != 5) reply(fd, 422, "application/json", "{\"error\":\"lamps_3_or_5\"}");
@@ -423,6 +459,13 @@ int main(int argc, char** argv) {
                         if (body.find("\"ntp\":true") != std::string::npos) g_sim_dev.ntp = true;
                         if (body.find("\"ntp\":false") != std::string::npos) g_sim_dev.ntp = false;
                         if (body.find("\"auto_start\":true") != std::string::npos) g_sim_dev.auto_start = true;
+                        if (body.find("\"intro_on\":true") != std::string::npos) g_sim_dev.intro_on = true;  // v0.76
+                        if (body.find("\"intro_on\":false") != std::string::npos) g_sim_dev.intro_on = false;
+                        g_sim_dev.intro_delay_ds = (int)std::lround(intro_d * 10.0);
+                        g_sim_dev.intro_level_pct = (int)intro_l;
+                        app.set_intro_gain(intro_l / 100.0);
+                        g_sim_dev.intro_len_ds = (int)std::lround(intro_n * 10.0);
+                        app.set_intro_length(intro_n);
                         if (body.find("\"auto_start\":false") != std::string::npos) g_sim_dev.auto_start = false;
                         reply(fd, 200, "application/json", restart ? "{\"ok\":true,\"restart\":true}" : "{\"ok\":true,\"restart\":false}");
                     }
@@ -433,8 +476,16 @@ int main(int argc, char** argv) {
                 } else if (sub == "/settings/strip" && method == "POST") {
                     std::string out;
                     ambi_bottom::StripConfig applied;
-                    const int code = app.post_strip_settings(body, kSimWledLength, &out, &applied);
-                    if (code == 200) strip = applied;
+                    bool previewed = false;  // v0.51
+                    const int code = app.post_strip_settings(body, kSimWledLength, &out, &applied, &previewed);
+                    if (code == 200 && !previewed) strip = applied;
+                    reply(fd, code, "application/json", out);
+                } else if (sub == "/discovery" && method == "GET") {  // v0.52
+                    reply(fd, 200, "application/json", app.discovery_json());
+                } else if (sub == "/test_colour" && method == "POST") {  // v0.52: the App's answer (the LEDs are the usermod's job)
+                    std::string out;
+                    ambi_bottom::App::TestColour tc;
+                    const int code = app.post_test_colour(body, &out, &tc);
                     reply(fd, code, "application/json", out);
                 } else if (sub == "/settings/wb_slots" && method == "GET") {  // v0.50
                     reply(fd, 200, "application/json", app.wb_slots_json(true));
@@ -445,6 +496,52 @@ int main(int argc, char** argv) {
                     const int code = app.post_wb_slot(body, kSimWledLength, &out, &applied, &changed);
                     if (code == 200 && changed) strip = applied;
                     reply(fd, code, "application/json", out);
+                } else if (sub == "/companion" && method == "GET") {  // v0.55: the mailbox; v0.61: 3 results + cam
+                    auto fsize = [](const std::string& f) {
+                        std::ifstream rf(f, std::ios::binary | std::ios::ate);
+                        return rf ? static_cast<long>(rf.tellg()) : 0L;
+                    };
+                    std::string info;
+                    const long s0 = fsize(g_dir + "/ambi_calib.json");
+                    if (s0 > 0)
+                        info = "{\"size\":" + std::to_string(s0) + ",\"sizes\":[" + std::to_string(s0) + "," +
+                               std::to_string(fsize(g_dir + "/ambi_calib_1.json")) + "," + std::to_string(fsize(g_dir + "/ambi_calib_2.json")) + "]}";
+                    std::string out = app.companion_json(info);
+                    if (!g_cam.empty()) out.insert(out.size() - 1, ",\"cam\":0");
+                    reply(fd, 200, "application/json", out);
+                } else if (sub == "/companion/cam" && method == "POST") {  // v0.61: the phone's camera thumbnail
+                    if (body.size() > 10240) reply(fd, 413, "application/json", "{\"error\":\"too_big\"}");
+                    else if (body.size() < 4 || (unsigned char)body[0] != 0xFF || (unsigned char)body[1] != 0xD8)
+                        reply(fd, 422, "application/json", "{\"error\":\"jpeg\"}");
+                    else { g_cam = body; reply(fd, 200, "application/json", "{\"ok\":true}"); }
+                } else if (sub == "/companion/cam" && method == "GET") {
+                    if (g_cam.empty()) reply(fd, 404, "application/json", "{\"error\":\"no_image\"}");
+                    else reply(fd, 200, "image/jpeg", g_cam);
+                } else if (sub == "/companion" && method == "POST") {
+                    std::string out;
+                    const int code = app.post_companion(body, &out);
+                    reply(fd, code, "application/json", out);
+                } else if (sub == "/calib_result" && method == "POST") {  // v0.55: the usermod writes a file; the sim too
+                    if (body.size() > 16384) reply(fd, 413, "application/json", "{\"error\":\"too_big\"}");
+                    else if (body.empty() || body.front() != '{' || body.back() != '}')
+                        reply(fd, 422, "application/json", "{\"error\":\"json_object\"}");
+                    else {
+                        // v0.61: keep three (newest .json, then _1, _2)
+                        std::rename((g_dir + "/ambi_calib_1.json").c_str(), (g_dir + "/ambi_calib_2.json").c_str());
+                        std::rename((g_dir + "/ambi_calib.json").c_str(), (g_dir + "/ambi_calib_1.json").c_str());
+                        std::ofstream wf(g_dir + "/ambi_calib.json", std::ios::binary | std::ios::trunc);
+                        wf << body;
+                        reply(fd, 200, "application/json", "{\"ok\":true,\"size\":" + std::to_string(body.size()) + "}");
+                    }
+                } else if (sub == "/calib_result" && method == "GET") {
+                    const std::string q = target.find('?') == std::string::npos ? std::string() : target.substr(target.find('?') + 1);
+                    const std::string fn = q == "n=1" ? "/ambi_calib_1.json" : q == "n=2" ? "/ambi_calib_2.json" : "/ambi_calib.json";
+                    std::ifstream rf(g_dir + fn, std::ios::binary);
+                    if (!rf) reply(fd, 404, "application/json", "{\"error\":\"no_result\"}");
+                    else {
+                        std::string t((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+                        reply(fd, 200, "application/json", t);
+                    }
                 } else if (sub == "/settings/jointspace" && method == "GET") {
                     reply(fd, 200, "application/json", app.jointspace_settings_json(true));
                 } else if (sub == "/settings/jointspace" && method == "POST") {
@@ -463,6 +560,12 @@ int main(int argc, char** argv) {
                     reply(fd, code, "application/json", out);
                 } else if (sub == "/log" && method == "GET") {
                     reply(fd, 200, "application/json", app.log_json());
+                } else if (sub == "/intro" && method == "POST") {  // v0.76, as the usermod
+                    if (body.find("\"stop\":true") != std::string::npos) { app.stop_intro(); reply(fd, 200, "application/json", "{\"ok\":true}"); }
+                    else if (body.find("\"play\":true") == std::string::npos) reply(fd, 422, "application/json", "{\"error\":\"play_or_stop\"}");
+                    else if (!app.running()) reply(fd, 409, "application/json", "{\"error\":\"stopped\"}");
+                    else if (!app.start_intro(0.0)) reply(fd, 409, "application/json", "{\"error\":\"tv_streaming\"}");
+                    else reply(fd, 200, "application/json", "{\"ok\":true}");
                 } else if (sub == "/demo" && method == "GET") {
                     reply(fd, 200, "application/json", app.demo_json());
                 } else if (sub == "/demo" && method == "POST" && !g_sim_dev.demo_enabled &&

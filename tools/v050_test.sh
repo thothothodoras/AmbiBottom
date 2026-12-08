@@ -39,7 +39,7 @@ check "slots kept after a restart" "[ \"\$(curl -s $S/wb_slots | js 'd[\"slots\"
 # ---- page
 P="$D/en.html"; curl -s $H/ambi/en > "$P"
 check "page: three slot rows (name, Save, Load, clear) in the camera card" "[ \$(grep -o 'class=\"wb-slot\" data-n=' $P | wc -l) = 3 ] && grep -q 'class=\"wb-slot-load\"' $P && python3 -c \"import sys;p=open('$P').read();sys.exit(0 if p.index('id=\\\"espCamPanel\\\"')<p.index('id=\\\"wbSlots\\\"') else 1)\""
-check "page: camera steps once per new frame, at most 40 steps" "grep -q 'v.currentTime===cam.vt' $P && grep -q '++cam.steps>40' $P"
+check "page: v0.55 - the ESP page's own camera calibration is gone (the companion does it)" "! grep -q 'camCanvas' $P && ! grep -q 'cam.vt' $P && grep -q 'id=\"companionLink\"' $P"
 check "page: state polling gives up after 3 s (AbortController)" "grep -q 'new AbortController(),tm=setTimeout(()=>ac.abort(),3000)' $P"
 check "page: Diagnosis compares WLED with wled_ma_target" "grep -q 'wled_ma_target' $P"
 

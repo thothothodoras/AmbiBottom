@@ -317,21 +317,36 @@ static std::vector<RGBf> strip_curve(const std::vector<RGBf>& lamps, int count, 
     return blend_anchors(anchors, count, s);
 }
 
-std::vector<RGB8> render_at(const std::vector<RGB8>& lamps, int anchors, int led_count, const Settings& s,
-                            const Corners* corners) {
-    std::vector<RGBf> lamp_f;
-    lamp_f.reserve(lamps.size());
-    for (const auto& c : lamps) lamp_f.push_back(to_f(c));
-
-    std::vector<RGBf> anchor_f = strip_curve(lamp_f, std::max(anchors, 1), s, corners);
-    std::vector<RGBf> led_f = resample(anchor_f, led_count);
-    if (layout_is_tv(s) && !custom_layout_active(s, static_cast<int>(lamps.size()))) apply_edges(led_f, lamp_f, s, corners);
+// v0.67: the colour stage of render_at (saturation, calibration matrix or white balance, brightness, the eye trims),
+// on its own so the dark white point can run one white through it
+void colour_stage(std::vector<RGBf>& v, const Settings& s) {
+    // v0.55: saturation (1 = off): each colour away from / toward its own grey, before the correction
+    const double sat = std::max(0.0, std::min(2.0, s.saturation));
+    if (sat != 1.0)
+        for (auto& c : v) {
+            const double y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+            double r = std::max(0.0, y + sat * (c.r - y)), g = std::max(0.0, y + sat * (c.g - y)),
+                   bl = std::max(0.0, y + sat * (c.b - y));
+            const double mx = std::max(r, std::max(g, bl));
+            const double k = mx > 255.0 ? 255.0 / mx : 1.0;
+            c = {r * k, g * k, bl * k};
+        }
     {
         const double b = std::max(0.0, std::min(1.0, s.brightness));
         const double wr = std::max(0.0, std::min(1.0, s.wb_r)), wg = std::max(0.0, std::min(1.0, s.wb_g)),
                      wbb = std::max(0.0, std::min(1.0, s.wb_b));
-        if (b < 1.0 || wr < 1.0 || wg < 1.0 || wbb < 1.0)
-            for (auto& c : led_f) {
+        if (s.cm_on) {  // v0.52: the calibration's colour matrix replaces the white balance + keep_pure
+            const auto& m = s.cm;
+            for (auto& c : v) {
+                double r = std::max(0.0, m[0] * c.r + m[1] * c.g + m[2] * c.b);
+                double g = std::max(0.0, m[3] * c.r + m[4] * c.g + m[5] * c.b);
+                double bl = std::max(0.0, m[6] * c.r + m[7] * c.g + m[8] * c.b);
+                const double mx = std::max(r, std::max(g, bl));
+                const double k = mx > 255.0 ? 255.0 / mx : 1.0;  // too bright for the LED: scale the whole colour
+                c = {r * k * b, g * k * b, bl * k * b};
+            }
+        } else if (b < 1.0 || wr < 1.0 || wg < 1.0 || wbb < 1.0)
+            for (auto& c : v) {
                 double t = 0.0;  // v0.49: 0 = full white balance, 1 = none (a pure colour)
                 if (s.wb_keep_pure) {
                     const double mx = std::max(c.r, std::max(c.g, c.b)), mn = std::min(c.r, std::min(c.g, c.b));
@@ -341,14 +356,195 @@ std::vector<RGB8> render_at(const std::vector<RGB8>& lamps, int anchors, int led
                 }
                 c = {c.r * b * (wr + (1.0 - wr) * t), c.g * b * (wg + (1.0 - wg) * t), c.b * b * (wbb + (1.0 - wbb) * t)};
             }
+        // v0.55: the eye's warm / green trim on top (0 / 0 = off), the white's total drive kept
+        const double tw = std::max(-2.0, std::min(2.0, s.trim_warm)), tg = std::max(-2.0, std::min(2.0, s.trim_green));
+        if (tw != 0.0 || tg != 0.0) {
+            const double K = std::log(2.0);
+            const double w[3] = {std::exp(-K * tw / 2 + K * tg / 4), std::exp(-K * tg / 2), std::exp(K * tw / 2 + K * tg / 4)};
+            double base[3];
+            if (s.cm_on)
+                for (int o = 0; o < 3; ++o) base[o] = std::max(0.0, s.cm[3 * o] + s.cm[3 * o + 1] + s.cm[3 * o + 2]);
+            else
+                base[0] = wr, base[1] = wg, base[2] = wbb;
+            const double before = base[0] + base[1] + base[2], after = w[0] * base[0] + w[1] * base[1] + w[2] * base[2];
+            const double f = after > 1e-9 ? before / after : 1.0;
+            const double g[3] = {w[0] * f, w[1] * f, w[2] * f};
+            for (auto& c : v) {
+                const double r = c.r * g[0], gg = c.g * g[1], bl = c.b * g[2];
+                const double mx = std::max(r, std::max(gg, bl));
+                const double k = mx > 255.0 ? 255.0 / mx : 1.0;
+                c = {r * k, gg * k, bl * k};
+            }
+        }
     }
 
+}
+
+// v0.67 (colour test 2026-11-29: the dark grey ramp came out yellow): below ~12 LED levels the white the pipeline
+// makes (the calibration was measured on bright colours) is pulled toward the eye's black (black_led_*, «λευκό»
+// at ~1 level): per-channel gains from the pipeline's own dim white to black_led's ratio, full at ≤ 2 levels,
+// none at ≥ 12. Colours keep their hue (the same gains for every colour of that level), only the low white moves.
+void dark_white_point(std::vector<RGBf>& v, const Settings& s) {
+    const RGB8 tv_white = srgb_to_led(xy_bri_to_rgb(0.2654, 0.2718, 254.0));  // the TV's Hue white (measured)
+    const RGB8 lamp = s.hue_internal ? hue_to_internal(tv_white, 1.0) : tv_white;
+    std::vector<RGBf> w{to_f(lamp)};
+    colour_stage(w, s);
+    const double eye[3] = {s.black_led_r, s.black_led_g, s.black_led_b};
+    const double pipe[3] = {w[0].r, w[0].g, w[0].b};
+    if (pipe[1] <= 0.0 || eye[1] <= 0.0) return;
+    double g[3];
+    for (int c = 0; c < 3; ++c) g[c] = pipe[c] > 0.0 ? (eye[c] / eye[1]) / (pipe[c] / pipe[1]) : 1.0;
+    for (int c = 0; c < 3; ++c) g[c] = std::max(0.25, std::min(4.0, g[c]));
+    for (auto& c : v) {
+        const double m = std::max({c.r, c.g, c.b});
+        const double t = std::max(0.0, std::min(1.0, (12.0 - m) / 10.0));
+        if (t <= 0.0) continue;
+        c = {c.r * (1.0 + t * (g[0] - 1.0)), c.g * (1.0 + t * (g[1] - 1.0)), c.b * (1.0 + t * (g[2] - 1.0))};
+    }
+}
+
+std::vector<RGB8> render_at(const std::vector<RGB8>& lamps, int anchors, int led_count, const Settings& s,
+                            const Corners* corners) {
+    std::vector<RGBf> lamp_f;
+    lamp_f.reserve(lamps.size());
+    for (const auto& c : lamps) lamp_f.push_back(to_f(c));
+
+    std::vector<RGBf> anchor_f = strip_curve(lamp_f, std::max(anchors, 1), s, corners);
+    std::vector<RGBf> led_f = resample(anchor_f, led_count);
+    if (layout_is_tv(s) && !custom_layout_active(s, static_cast<int>(lamps.size()))) apply_edges(led_f, lamp_f, s, corners);
+    colour_stage(led_f, s);
+    if (s.dark_white) dark_white_point(led_f, s);  // v0.67
     std::vector<RGB8> out(led_f.size());
-    for (size_t i = 0; i < led_f.size(); ++i) out[i] = to_8(led_f[i]);
+    if (s.dither) {  // v0.66
+        for (size_t i = 0; i < led_f.size(); ++i) {
+            const int li = static_cast<int>(i);
+            out[i] = {dither_level(led_f[i].r, li, 0), dither_level(led_f[i].g, li, 1), dither_level(led_f[i].b, li, 2)};
+        }
+    } else {
+        for (size_t i = 0; i < led_f.size(); ++i) out[i] = to_8(led_f[i]);
+    }
     return out;
 }
 
 }  // namespace
+
+namespace {
+// v0.68 / v0.69: the per-hue table (Settings::hue_table: shift°, saturation gain, level gain every 30°)
+void apply_hue_fix(double v[3], const double* t) {
+    const double mx = std::max({v[0], v[1], v[2]}), mn = std::min({v[0], v[1], v[2]});
+    if (mx <= 0.0) return;
+    const double s = (mx - mn) / mx;
+    if (s <= 0.0) return;
+    double h;  // HSV hue in degrees
+    if (mx == v[0]) h = 60.0 * std::fmod((v[1] - v[2]) / (mx - mn), 6.0);
+    else if (mx == v[1]) h = 60.0 * ((v[2] - v[0]) / (mx - mn) + 2.0);
+    else h = 60.0 * ((v[0] - v[1]) / (mx - mn) + 4.0);
+    if (h < 0) h += 360.0;
+    const int i = static_cast<int>(h / 30.0) % 12;
+    const double f = (h - i * 30.0) / 30.0;
+    const double* a = t + 3 * i;
+    const double* b = t + 3 * ((i + 1) % 12);
+    const double dh = a[0] + f * (b[0] - a[0]), gn = a[1] + f * (b[1] - a[1]);
+    const double lg = 1.0 + std::min(1.0, s / 0.3) * ((a[2] + f * (b[2] - a[2])) - 1.0);  // greys keep their level
+    const double w = std::max(0.0, std::min(1.0, (s - 0.6) / 0.2));  // only the strong colours gain saturation
+    const double s2 = std::min(1.0, s * (1.0 + w * (gn - 1.0)));
+    double h2 = std::fmod(h + dh * std::min(1.0, s / 0.3) + 360.0, 360.0);  // greys barely turn
+    // HSV -> RGB at value mx
+    const double c = mx * s2, hp = h2 / 60.0, x = c * (1.0 - std::fabs(std::fmod(hp, 2.0) - 1.0)), m = mx - c;
+    double r = 0, g = 0, bl = 0;
+    if (hp < 1) r = c, g = x;
+    else if (hp < 2) r = x, g = c;
+    else if (hp < 3) g = c, bl = x;
+    else if (hp < 4) g = x, bl = c;
+    else if (hp < 5) r = x, bl = c;
+    else r = c, bl = x;
+    v[0] = (r + m) * lg, v[1] = (g + m) * lg, v[2] = (bl + m) * lg;
+}
+}  // namespace
+
+RGB8 hue_to_internal(RGB8 lamp, double bri01, double gain, const double* table) {
+    const double in[3] = {lamp.r / 255.0, lamp.g / 255.0, lamp.b / 255.0};
+    double v[3];
+    for (int r = 0; r < 3; ++r) {
+        v[r] = 0.0;
+        for (int k = 0; k < 3; ++k) v[r] += kHueToInternal[r][k] * in[k];
+        v[r] = std::max(0.0, v[r]);
+    }
+    double level_gain = 1.0;
+    if (table) {  // v0.68; v0.69 the level gain of that hue scales the level below
+        const double before = std::max({v[0], v[1], v[2]});
+        apply_hue_fix(v, table);
+        const double after = std::max({v[0], v[1], v[2]});
+        if (before > 0.0 && after > 0.0) level_gain = after / before;
+    }
+    const double m = std::max({v[0], v[1], v[2]});
+    if (m <= 0.0) return {0, 0, 0};
+    const double b = std::max(0.0, std::min(1.0, bri01));
+    // the internal max (bri = sqrt(max / 255)), v0.67 gain, v0.69 the hue's level gain
+    const double level = std::min(255.0, b * b * 255.0 * std::max(1.0, gain) * level_gain);
+    auto to8 = [&](double c) { return static_cast<uint8_t>(std::lround(std::max(0.0, std::min(255.0, c / m * level)))); };
+    return {to8(v[0]), to8(v[1]), to8(v[2])};
+}
+
+RGBW8 to_rgbw(RGB8 c, const Settings& s) {
+    if (!s.rgbw) return {c.r, c.g, c.b, 0};
+    const double wr = std::max(0.05, s.w_r), wg = std::max(0.05, s.w_g), wb = std::max(0.05, s.w_b);
+    // the modelled current changes by w · (ma_scale_w - Σ w_i · ma_scale_i): only take the white out if that is ≤ 0
+    if (s.ma_scale_w - (wr * s.ma_scale_r + wg * s.ma_scale_g + wb * s.ma_scale_b) > 0.0) return {c.r, c.g, c.b, 0};
+    const double w = std::min({255.0, c.r / wr, c.g / wg, c.b / wb});
+    const int wi = static_cast<int>(std::floor(w));
+    auto left = [&](uint8_t v, double k) { return static_cast<uint8_t>(std::max(0L, std::lround(v - wi * k))); };
+    return {left(c.r, wr), left(c.g, wg), left(c.b, wb), static_cast<uint8_t>(wi)};
+}
+
+bool side_match(uint16_t x16, uint16_t y16, uint16_t bri16, RGB8 zone, double& d, double& level, const double* table) {
+    const int zm = std::max({int(zone.r), int(zone.g), int(zone.b)});
+    if (zm < 12) return false;
+    const RGB8 in = hue_to_internal(srgb_to_led(xy_bri_to_rgb(x16 / 65535.0, y16 / 65535.0, bri16 / 65535.0 * 254.0)),
+                                    bri16 / 65535.0, 1.0, table);
+    const int im = std::max({int(in.r), int(in.g), int(in.b)});
+    const double si = double(in.r) + in.g + in.b, sz = double(zone.r) + zone.g + zone.b;
+    if (im <= 0 || si <= 0 || sz <= 0) return false;
+    d = std::hypot(in.r / si - zone.r / sz, in.g / si - zone.g / sz);
+    level = double(im) / zm;
+    return true;
+}
+
+const char* black_mode_name(int m) {
+    return m == kBlackOff ? "off" : m == kBlackColour ? "colour" : m == kBlackAuto ? "auto" : m == kBlackLed ? "led" : "tv";
+}
+
+uint8_t dither_level(double v, int led, int ch) {
+    const double t = led * 0.6180339887 + ch * 0.333;
+    const double thr = t - std::floor(t);  // golden-ratio spread: any run of LEDs gets evenly spaced thresholds
+    return static_cast<uint8_t>(std::max(0.0, std::min(255.0, std::floor(v + thr))));
+}
+int black_mode_from(const std::string& s, int fallback) {
+    if (s == "tv") return kBlackTv;
+    if (s == "off") return kBlackOff;
+    if (s == "colour") return kBlackColour;
+    if (s == "auto") return kBlackAuto;
+    if (s == "led") return kBlackLed;
+    return fallback;
+}
+bool is_tv_black_floor(uint16_t x16, uint16_t y16, uint16_t bri16) {
+    // ±0.005 in x / y around the measured value; bri up to 10 % (it may follow the Ambilight brightness menu).
+    // Real dark content has the TV's own white point (x 0.265 / y 0.272), far from this.
+    return bri16 > 0 && bri16 <= 6554 && std::abs(int(x16) - 20176) <= 330 && std::abs(int(y16) - 21194) <= 330;
+}
+
+double CornerFreshness::factor(double now, double js_sample_time, double hue_level) {
+    if (last_level >= 0.0 && hue_level >= 0.0) {
+        const double d = std::fabs(hue_level - last_level), m = std::max(hue_level, last_level);
+        if (d > kCutAbs && d > kCutRel * m) cut_time = now;
+    }
+    if (hue_level >= 0.0) last_level = hue_level;
+    if (js_sample_time < cut_time) return 0.0;
+    const double age = now - js_sample_time;
+    if (age <= kFreshS) return 1.0;
+    if (age >= kStaleS) return 0.0;
+    return (kStaleS - age) / (kStaleS - kFreshS);
+}
 
 std::vector<double> lamp_positions(int lamp_count, double inset) {
     inset = std::max(0.0, std::min(0.45, inset));

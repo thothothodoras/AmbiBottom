@@ -39,7 +39,7 @@ check "ambi_page_gz.h: the Greek copy is behind AMBIBOTTOM_PAGE_EL" "grep -q '^#
 # ---- white balance through the settings API
 curl -s -XPOST -d '{"wb_r":1,"wb_g":0.9,"wb_b":0.75}' $H/ambi/api/settings/strip > "$D/wb.json"
 check "white balance saved (0.9 / 0.75) and returned" "[ \"\$(curl -s $H/ambi/api/settings/strip | js 'd[\"settings\"][\"wb_g\"],d[\"settings\"][\"wb_b\"]')\" = '0.9 0.75' ]"
-check "white balance below 0.2 -> clamped or refused, never 0" "curl -s -o /dev/null -XPOST -d '{\"wb_b\":0}' $H/ambi/api/settings/strip; [ \"\$(curl -s $H/ambi/api/settings/strip | js 'd[\"settings\"][\"wb_b\"]>=0.2')\" = True ]"
+check "white balance below the floor (0.1 since v0.51) -> clamped or refused, never 0" "curl -s -o /dev/null -XPOST -d '{\"wb_b\":0}' $H/ambi/api/settings/strip; [ \"\$(curl -s $H/ambi/api/settings/strip | js 'd[\"settings\"][\"wb_b\"]>=0.1')\" = True ]"
 
 # ---- JointSpace off: no connection while the TV streams
 curl -s -XPOST -d '{"username":"tvuser","password":"tvpass","tv_ip":"127.0.0.1"}' $H/ambi/api/settings/jointspace > /dev/null

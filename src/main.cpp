@@ -15,7 +15,7 @@
 // glance at the log, with zero ambiguity, says which build is actually
 // running. Added after a real mix-up where a re-extracted zip silently
 // kept stale pre-JointSpace source files and nothing printed said so.
-#define AMBI_BRIDGE_VERSION "v0.50"
+#define AMBI_BRIDGE_VERSION "v0.71"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

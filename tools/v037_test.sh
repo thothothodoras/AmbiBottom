@@ -21,7 +21,7 @@ mkdir -p "$D/state"
 python3 "$T/make_esp_page.py" --check > /dev/null && ok "generated page matches src/monitor_server.cpp" || bad "page out of date (tools/make_esp_page.py)"
 P="$R/firmware/wled-usermod/AmbiBottom/ambi_page.html"
 check "page calls no /api/ path directly (only /ambi/api/)" "! grep -q \"fetch('/api/\" '$P'"
-check "page has the ESP panel and no EventSource use" "grep -q 'id=\"espPanel\"' '$P' && grep -q 'if(false&&window.EventSource)' '$P'"
+check "page has the ESP panel and no EventSource use" "grep -q 'id=\"espPanel\"' '$P' && ! grep -q 'EventSource' '$P'"  # v0.75: the dead SSE branch removed
 python3 - "$P" "$D" <<'EOF'
 import re, sys
 p = open(sys.argv[1], encoding="utf-8").read()

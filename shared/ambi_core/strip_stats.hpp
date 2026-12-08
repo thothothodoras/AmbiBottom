@@ -48,7 +48,7 @@ constexpr double kMinValidEpoch = 1.6e9;  // 2020-09: below = the clock is not s
 constexpr size_t kMaxEpisodes = 20;
 constexpr size_t kMaxDays = 14;
 constexpr bool kDayPerLed = false;      // per-LED mAh per day: ~690 bytes a day on the heap
-constexpr double kSaveEveryS = 300.0;   // flash writes: every 5 min while streaming
+constexpr double kSaveEveryS = 900.0;   // flash writes: every 15 min while streaming (v0.56; was 5 min)
 #else
 constexpr size_t kMaxEpisodes = 50;
 constexpr size_t kMaxDays = 30;
@@ -61,6 +61,9 @@ struct LedTotals {
     double s_hot = 0;    // seconds with the brightest channel >= 95 %
     double s_peak = 0;   // seconds held as a limiter peak while over budget
     double level_s = 0;  // integral of the level (0..1) over time -> average = level_s / stream_s
+    // v0.56 («Χρήση LED»): equivalent full-on SECONDS per channel r / g / b = Σ PWM/255 · dt, for the time the
+    // colour was SHOWN (charged when the next frame replaces it); no idle. Hours = eq_s / 3600.
+    double eq_s[3] = {0.0, 0.0, 0.0};
 };
 
 struct Totals {
@@ -70,6 +73,7 @@ struct Totals {
     double over_s = 0;            // of which over the budget (limited)
     uint64_t frames = 0, frames_limited = 0;
     double max_wanted_ma = 0;     // highest current a frame asked for (before the limit)
+    std::string eq_since;         // v0.56: when eq_s started counting here (older logs had none: later than `since`)
 };
 
 struct Day {
@@ -161,6 +165,7 @@ private:
     double last_save_epoch_ = 0;
     bool dirty_ = false;
     double clock_ = 0;         // v0.41: the time episodes are measured in (epoch, or a steady count without a clock)
+    std::vector<color_pipeline::RGB8> prev_;   // v0.56: the colours on the strip since the last frame (charged with its dt)
 };
 
 // Local time helpers (exposed for tests). "" when epoch_s < kMinValidEpoch.

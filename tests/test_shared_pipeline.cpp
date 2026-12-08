@@ -2,9 +2,13 @@
 // HueStream parser, TV-lock rules): proof that this part - the one the ESP32
 // usermod compiles too - needs nothing but the C++ standard library.
 #include "jointspace_fetch.hpp"
+#include <algorithm>
+#include <array>
 #include <cassert>
+#include <cjson/cJSON.h>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "color_pipeline.hpp"
@@ -206,10 +210,10 @@ static void test_white_balance() {
         assert(std::abs(int(warm[i].b) - int(plain[i].b) / 2) <= 1);
         assert(std::abs(int(warm[i].g) - int(plain[i].g * 9 / 10)) <= 1);
     }
-    s.wb_b = 0.0;  // out of range -> sanitize clamps to 0.2
+    s.wb_b = 0.0;  // out of range -> sanitize clamps to 0.1 (v0.51; was 0.2)
     settings::sanitize(s);
-    assert(s.wb_b == 0.2);
-    std::printf("[ok] v0.48 white balance: blue x0.5, green x0.9, red kept; clamped to 0.2..1\n");
+    assert(s.wb_b == 0.1);
+    std::printf("[ok] v0.48 white balance: blue x0.5, green x0.9, red kept; clamped to 0.1..1\n");
     // v0.49: keep pure colours - a pure blue is not dimmed, the TV's bluish white is corrected in full
     Settings k;
     k.led_count = 6;
@@ -242,6 +246,51 @@ static void test_white_balance() {
     pw.esp_same_port_ma = 400;
     assert(color_pipeline::effective_budget_ma(pw) == 50);  // never below 50 mA for the strip
     std::printf("[ok] v0.49 shared USB port: strip budget = port limit - the board's share (>= 50 mA)\n");
+}
+
+// v0.52: the calibration's colour matrix (cm) replaces the white balance + keep_pure while cm_on
+static void test_colour_matrix() {
+    using color_pipeline::RGB8;
+    Settings s;
+    s.led_count = 6;
+    s.current_budget_ma = 100000;
+    s.peak_emphasis = 0;
+    const std::vector<RGB8> lamps(3, RGB8{200, 100, 50});
+    const auto plain = color_pipeline::render_strip(lamps, s);
+    s.cm_on = true;  // identity = no change, even with a white balance set (cm replaces it)
+    s.wb_b = 0.3;
+    const auto ident = color_pipeline::render_strip(lamps, s);
+    for (size_t i = 0; i < plain.size(); ++i) assert(ident[i].r == plain[i].r && ident[i].g == plain[i].g && ident[i].b == plain[i].b);
+    s.cm = {0, 1, 0, 1, 0, 0, 0, 0, 1};  // swap red and green
+    const auto sw = color_pipeline::render_strip(lamps, s);
+    for (size_t i = 0; i < sw.size(); ++i) assert(sw[i].r == plain[i].g && sw[i].g == plain[i].r && sw[i].b == plain[i].b);
+    s.cm = {2, 0, 0, 0, 2, 0, 0, 0, 2};  // too bright: scaled down as a whole, the hue kept
+    const auto big = color_pipeline::render_strip(lamps, s);
+    for (const RGB8& c : big) {
+        assert(c.r <= 255 && c.r >= 250);
+        assert(std::abs(int(c.g) * 2 - int(c.r)) <= 2 && std::abs(int(c.b) * 4 - int(c.r)) <= 4);
+    }
+    s.cm = {1, -1, 0, 0, 1, 0, 0, 0, 1};  // r - g of a green colour < 0 -> 0
+    const auto neg = color_pipeline::render_strip(std::vector<RGB8>(3, RGB8{50, 200, 0}), s);
+    for (const RGB8& c : neg) assert(c.r == 0);
+    s.cm = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    s.brightness = 0.5;  // the brightness still applies
+    const auto half = color_pipeline::render_strip(lamps, s);
+    for (size_t i = 0; i < half.size(); ++i) assert(std::abs(int(half[i].r) * 2 - int(plain[i].r)) <= 2);
+    s.cm = {9, 0, 0, 0, 1, 0, 0, 0, -9};  // sanitize: -2..2
+    settings::sanitize(s);
+    assert(s.cm[0] == 2 && s.cm[8] == -2);
+    // JSON round trip + all-or-nothing merge
+    cJSON* j = settings::to_json(s);
+    Settings r;
+    settings::merge_json(r, j);
+    cJSON_Delete(j);
+    assert(r.cm_on && r.cm[0] == 2 && r.cm[8] == -2);
+    cJSON* bad = cJSON_Parse("{\"cm\":[1,2,3]}");
+    settings::merge_json(r, bad);
+    cJSON_Delete(bad);
+    assert(r.cm[0] == 2);
+    std::printf("[ok] v0.52 colour matrix: identity, swap, overflow keeps the hue, negatives 0, brightness, -2..2, JSON\n");
 }
 
 // v0.45: the JointSpace pairing signature = base64(HMAC-SHA1(shared key, timestamp + pin)),
@@ -400,7 +449,8 @@ static void test_stream_renderer() {
     // v0.33: with the default rise_ms the very first frame, and the first frame
     // after a pause, no longer jump to the full budget in one step
     {
-        Settings d;  // defaults: 43 LEDs, 450 mA, rise 120 ms
+        Settings d;  // defaults: 43 LEDs, 450 mA
+        d.rise_ms = 120;    // v0.72: the default is 0 now; the limiter itself is still tested
         d.fade_in_ms = 0;   // v0.42: the v0.33 soft start alone (fade_in / dark fade: test_soft_on_off)
         d.fade_out_ms = 0;
         d.smooth_ms = 0;    // v0.44
@@ -440,16 +490,375 @@ static void test_stream_renderer() {
     std::printf("[ok] StreamRenderer: same output as the manual steps, lamp order, RGB frames, hold/fade/black/stopped, rise\n");
 }
 
+// v0.62: the TV's fixed «black» Hue value -> as sent / off / a chosen colour, per lamp; settings JSON round trip
+static void test_black_floor() {
+    using color_pipeline::is_tv_black_floor;
+    assert(is_tv_black_floor(20176, 21194, 4112));           // measured 2026-11-26, minutes long
+    assert(is_tv_black_floor(20300, 21000, 6000));           // a little off / brighter (Ambilight brightness)
+    assert(!is_tv_black_floor(17393, 17813, 4112));          // the TV's own white point (dark grey content)
+    assert(!is_tv_black_floor(20176, 21194, 20000));         // the same colour but bright = content
+    assert(!is_tv_black_floor(20176, 21194, 0));
+    Settings s;
+    s.led_count = 12;
+    s.rise_ms = s.fade_in_ms = s.fade_out_ms = s.smooth_ms = 0;
+    huestream::Frame f;
+    f.major = 1;
+    f.colorspace = 1;
+    f.channels = {{"1", 20176, 21194, 4112}, {"2", 20176, 21194, 4112}, {"3", 20176, 21194, 4112}};
+    color_pipeline::StreamRenderer tv, off, col;
+    assert(s.black_mode == color_pipeline::kBlackTv);  // the default keeps v0.61's behaviour
+    tv.on_frame(f, s, 1.0);
+    assert(tv.info().black_lamps == 3 && tv.leds()[6].r > 0);
+    Settings so = s;
+    so.black_mode = color_pipeline::kBlackOff;
+    off.on_frame(f, so, 1.0);
+    for (const auto& c : off.leds()) assert(c.r == 0 && c.g == 0 && c.b == 0);
+    Settings sc = s;
+    sc.black_mode = color_pipeline::kBlackColour;
+    sc.black_r = 0; sc.black_g = 0; sc.black_b = 200;
+    col.on_frame(f, sc, 1.0);
+    assert(col.leds()[6].b > 0 && col.leds()[6].r == 0);
+    // only the lamps that carry the value: lamp 2 bright red stays
+    huestream::Frame g = f;
+    g.channels[1] = {"2", 45000, 19000, 50000};
+    color_pipeline::StreamRenderer mix;
+    mix.on_frame(g, so, 1.0);
+    assert(mix.info().black_lamps == 2 && mix.leds()[6].r > 0);
+    // JSON round trip + validation
+    cJSON* j = cJSON_Parse("{\"black_mode\":\"colour\",\"black_r\":7,\"black_g\":8,\"black_b\":12}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    cJSON* bad = cJSON_Parse("{\"black_mode\":\"dark\",\"black_r\":300}");
+    assert(settings::validate_json(bad).size() == 2);
+    cJSON_Delete(bad);
+    cJSON* out = settings::to_json(t);
+    assert(std::string(cJSON_GetObjectItem(out, "black_mode")->valuestring) == "colour" && cJSON_GetObjectItem(out, "black_b")->valueint == 12);
+    cJSON_Delete(out);
+    assert(t.black_mode == color_pipeline::kBlackColour && t.black_r == 7 && t.black_g == 8 && t.black_b == 12);
+    std::printf("[ok] v0.62 black floor: detected, off / colour per lamp, JSON\n");
+}
+
+// v0.64: «Hue -> internal»: the largest channel becomes bri², the colour A · lamp (warmer than the Hue white)
+static void test_hue_internal() {
+    const RGB8 lamp = color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(0.2654, 0.2718, 0.5 * 254.0));
+    assert(lamp.b > lamp.r);                                    // the Hue white is cold
+    const RGB8 in = color_pipeline::hue_to_internal(lamp, 0.5);
+    const int mx = std::max({int(in.r), int(in.g), int(in.b)});
+    assert(mx >= 63 && mx <= 65);                               // 0.5² × 255 = 63.75
+    assert(in.r * 1.0 / std::max(1, int(in.b)) > lamp.r * 1.0 / std::max(1, int(lamp.b)));  // warmer than before
+    assert(color_pipeline::hue_to_internal(lamp, 1.0).r > 200 || color_pipeline::hue_to_internal(lamp, 1.0).b > 200 ||
+           color_pipeline::hue_to_internal(lamp, 1.0).g > 200);  // full bri: full level
+    const RGB8 fl = color_pipeline::hue_to_internal(color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(20176 / 65535.0, 21194 / 65535.0, 4112 / 65535.0 * 254.0)), 4112 / 65535.0);
+    assert(std::max({int(fl.r), int(fl.g), int(fl.b)}) <= 1);   // the TV «black» -> ~1 / 255, as inside the TV
+    // through the renderer: on vs off
+    Settings s;
+    s.led_count = 12;
+    s.rise_ms = s.fade_in_ms = s.fade_out_ms = s.smooth_ms = 0;
+    huestream::Frame f;
+    f.major = 1;
+    f.colorspace = 1;
+    f.channels = {{"1", 17393, 17813, 32768}, {"2", 17393, 17813, 32768}, {"3", 17393, 17813, 32768}};
+    color_pipeline::StreamRenderer off, on;
+    off.on_frame(f, s, 1.0);
+    Settings so = s;
+    so.hue_internal = true;
+    on.on_frame(f, so, 1.0);
+    const auto a = off.leds()[6], b = on.leds()[6];
+    assert(a.r + a.g + a.b > b.r + b.g + b.b);                  // darker (bri² < bri)
+    // JSON
+    cJSON* j = cJSON_Parse("{\"hue_internal\":true}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    assert(t.hue_internal);
+    std::printf("[ok] v0.64 hue -> internal: level bri², warmer white, black ~1, renderer, JSON\n");
+}
+
+// v0.65: black_mode «auto» = as the TV sends with hue_internal, the colour without
+static void test_black_auto() {
+    Settings s;
+    s.led_count = 12;
+    s.rise_ms = s.fade_in_ms = s.fade_out_ms = s.smooth_ms = 0;
+    s.black_mode = color_pipeline::kBlackAuto;
+    s.black_r = 40; s.black_g = 0; s.black_b = 0;  // an obvious colour
+    huestream::Frame f;
+    f.major = 1;
+    f.colorspace = 1;
+    f.channels = {{"1", 20176, 21194, 4112}, {"2", 20176, 21194, 4112}, {"3", 20176, 21194, 4112}};
+    color_pipeline::StreamRenderer a, b;
+    a.on_frame(f, s, 1.0);
+    const auto la = a.leds()[6];
+    assert(la.r > la.g && la.r > la.b);           // without hue_internal: the colour
+    Settings si = s;
+    si.hue_internal = true;
+    b.on_frame(f, si, 1.0);
+    const auto lb = b.leds()[6];
+    assert(lb.r <= 2 && lb.g <= 2 && lb.b <= 2);  // with it: the TV value, ~1 / 255
+    cJSON* j = cJSON_Parse("{\"black_mode\":\"auto\"}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    assert(t.black_mode == color_pipeline::kBlackAuto);
+    std::printf("[ok] v0.65 black auto: colour without hue_internal, TV value with it, JSON\n");
+}
+
+// v0.65: side_match - the lamp turned «internal» against a zone
+static void test_side_match() {
+    const color_pipeline::RGB8 lamp = color_pipeline::hue_to_internal(
+        color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(0.4, 0.4, 0.7 * 254.0)), 0.7);
+    double d = 1, l = 0;
+    assert(color_pipeline::side_match(26214, 26214, 45875, lamp, d, l));
+    assert(d < 0.01 && l > 0.95 && l < 1.05);                     // the same thing: no distance, level 1
+    assert(color_pipeline::side_match(26214, 26214, 45875, {static_cast<uint8_t>(lamp.r / 2), static_cast<uint8_t>(lamp.g / 2), static_cast<uint8_t>(lamp.b / 2)}, d, l));
+    assert(l > 1.8 && l < 2.2);                                    // half as bright inside: level 2
+    assert(color_pipeline::side_match(26214, 26214, 45875, {0, 0, 200}, d, l) && d > 0.2);  // blue vs warm: far
+    assert(!color_pipeline::side_match(26214, 26214, 45875, {5, 5, 5}, d, l));             // too dark
+    std::printf("[ok] v0.65 side match: same 0 / level 1, half level 2, far colour, dark skipped\n");
+}
+
+// v0.65: RGBW - off = no white; on = the white taken out of R, G, B; never more modelled current
+static void test_rgbw() {
+    Settings s;
+    const color_pipeline::RGB8 c{200, 150, 100};
+    auto w0 = color_pipeline::to_rgbw(c, s);
+    assert(w0.w == 0 && w0.r == 200 && w0.g == 150 && w0.b == 100);
+    s.rgbw = true;
+    auto w1 = color_pipeline::to_rgbw(c, s);
+    assert(w1.w == 100 && w1.r == 100 && w1.g == 50 && w1.b == 0);
+    auto ma = [&](int r, int g, int b, int w) { return r * s.ma_scale_r + g * s.ma_scale_g + b * s.ma_scale_b + w * s.ma_scale_w; };
+    assert(ma(w1.r, w1.g, w1.b, w1.w) <= ma(c.r, c.g, c.b, 0));
+    s.w_r = 0.9; s.w_g = 0.8; s.w_b = 0.5;
+    auto w2 = color_pipeline::to_rgbw(c, s);
+    assert(w2.w == 187 && w2.g == 0 && w2.r == 32 && w2.b <= 7);  // green runs out first: min(222, 187, 200)
+    s.w_r = s.w_g = s.w_b = 0.1; s.ma_scale_w = 1.0;         // a white that would draw more: not used
+    assert(color_pipeline::to_rgbw(c, s).w == 0);
+    cJSON* j = cJSON_Parse("{\"rgbw\":true,\"w_r\":0.9,\"w_g\":0.8,\"w_b\":0.5,\"ma_scale_w\":1.1}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    assert(t.rgbw && t.w_b == 0.5 && t.ma_scale_w == 1.1);
+    cJSON* bad = cJSON_Parse("{\"w_r\":2}");
+    assert(!settings::validate_json(bad).empty());
+    cJSON_Delete(bad);
+    std::printf("[ok] v0.65 rgbw: off, white out of RGB, partial white, no more current, JSON\n");
+}
+
+// v0.66: spatial dither (the average of a run of LEDs = the decimal level, static) and the LED black
+static void test_dither() {
+    double sum = 0;
+    for (int i = 0; i < 39; ++i) sum += color_pipeline::dither_level(1.4, i, 0);
+    assert(std::abs(sum / 39 - 1.4) < 0.06);                          // 39 LEDs average to 1.4
+    for (int i = 0; i < 39; ++i) {
+        const int v = color_pipeline::dither_level(1.4, i, 0);
+        assert(v == 1 || v == 2);                                       // neighbours differ by one step only
+    }
+    assert(color_pipeline::dither_level(0.0, 5, 1) == 0 && color_pipeline::dither_level(255.0, 5, 1) == 255);
+    assert(color_pipeline::dither_level(100.0, 7, 2) == 100);          // whole levels stay whole
+    // the LED black: a frame of TV-black lamps -> black_led_* as final levels, averaged over the strip
+    Settings s;
+    s.led_count = 39;
+    s.rise_ms = s.fade_in_ms = s.fade_out_ms = s.smooth_ms = 0;
+    s.black_mode = color_pipeline::kBlackLed;
+    huestream::Frame f;
+    f.major = 1;
+    f.colorspace = 1;
+    f.channels = {{"1", 20176, 21194, 4112}, {"2", 20176, 21194, 4112}, {"3", 20176, 21194, 4112}};
+    color_pipeline::StreamRenderer r;
+    r.on_frame(f, s, 1.0);
+    double a[3] = {0, 0, 0};
+    for (const auto& c : r.leds()) { a[0] += c.r; a[1] += c.g; a[2] += c.b; }
+    assert(std::abs(a[0] / 39 - 1.4) < 0.08 && std::abs(a[1] / 39 - 1.0) < 0.08 && std::abs(a[2] / 39 - 0.85) < 0.08);
+    color_pipeline::StreamRenderer r2;                                  // the same pattern next frame: static
+    r2.on_frame(f, s, 1.0);
+    r2.on_frame(f, s, 1.04);
+    for (size_t i = 0; i < r.leds().size(); ++i)
+        assert(r2.leds()[i].r == r.leds()[i].r && r2.leds()[i].g == r.leds()[i].g && r2.leds()[i].b == r.leds()[i].b);
+    // dither on the normal path: a dim grey gradient keeps its average
+    Settings d = s;
+    d.black_mode = color_pipeline::kBlackTv;
+    d.dither = true;
+    cJSON* j = cJSON_Parse("{\"dither\":true,\"black_mode\":\"led\",\"black_led_r\":1.4,\"black_led_g\":1,\"black_led_b\":0.85}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    assert(t.dither && t.black_mode == color_pipeline::kBlackLed && t.black_led_b == 0.85);
+    cJSON* bad = cJSON_Parse("{\"black_led_r\":20}");
+    assert(!settings::validate_json(bad).empty());
+    cJSON_Delete(bad);
+    std::printf("[ok] v0.66 dither: averages, one step, static; LED black 1.4/1/0.85 over the strip; JSON\n");
+}
+
+// v0.67: gain, the glide out of black without a jump, partly black frames, the dark white point
+static void test_v067() {
+    const color_pipeline::RGB8 white = color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(0.2654, 0.2718, 254.0));
+    const auto g1 = color_pipeline::hue_to_internal(white, 0.3), g3 = color_pipeline::hue_to_internal(white, 0.3, 3.0);
+    const int m1 = std::max({int(g1.r), int(g1.g), int(g1.b)}), m3 = std::max({int(g3.r), int(g3.g), int(g3.b)});
+    assert(m1 >= 22 && m1 <= 24 && m3 >= 67 && m3 <= 70);                   // 0.09 × 255 (× 3)
+    assert(std::max({int(color_pipeline::hue_to_internal(white, 1.0, 8.0).r), 0}) <= 255);
+    // the glide: bri rises at the floor xy, then the xy leaves it - the strip's mean never jumps
+    Settings s;
+    s.led_count = 39;
+    s.rise_ms = s.fade_in_ms = s.fade_out_ms = s.smooth_ms = 0;
+    s.black_mode = color_pipeline::kBlackLed;
+    s.hue_internal = true;
+    s.internal_gain = 4.0;
+    s.dither = true;
+    s.cm_on = true;  // the device's calibration (2026-11-29): a 1-level lamp step lands below 1 LED level, dithered
+    s.cm = {0.7087, 0.118, 0.03, 0.0056, 0.33, 0.07, 0.01, 0, 0.3364};
+    color_pipeline::StreamRenderer r;
+    double prev = -1, worst = 0, first = 0, last = 0;
+    for (int k = 0; k <= 240; ++k) {  // bri +20 a frame: the TV glided 4112 -> 5397 in ~4 s (~13 a frame)
+        const int bri = 4112 + k * 20;
+        // as on the TV (ramp capture 2026-11-29): the xy glides from the floor's to the TV white while bri rises
+        const double gl = std::max(0.0, std::min(1.0, (bri - 4800) / 1600.0));
+        const uint16_t x = static_cast<uint16_t>(20176 + gl * (17393 - 20176)), y = static_cast<uint16_t>(21194 + gl * (17813 - 21194));
+        huestream::Frame f;
+        f.major = 1;
+        f.colorspace = 1;
+        f.channels = {{"1", x, y, static_cast<uint16_t>(bri)}, {"2", x, y, static_cast<uint16_t>(bri)}, {"3", x, y, static_cast<uint16_t>(bri)}};
+        r.on_frame(f, s, 1.0 + k * 0.04);
+        double m = 0;  // the mean of r + g + b over the strip
+        for (const auto& c : r.leds()) m += c.r + c.g + c.b;
+        m /= 39.0;
+        if (k == 0) first = m;
+        if (prev >= 0) worst = std::max(worst, std::abs(m - prev));
+        prev = last = m;
+    }
+    assert(std::abs(first - 3.25) < 0.3);   // starts on black_led (1.4 + 1 + 0.85: final levels, no cm)
+    assert(last > first);                    // ends brighter than black
+    assert(worst < 1.8);                     // no jump between frames (v0.66 jumped from black to the colour at once)
+    // partly black: lamp 1 black, lamp 3 red - the left end is black_led, the right end red
+    huestream::Frame p;
+    p.major = 1;
+    p.colorspace = 1;
+    p.channels = {{"1", 20176, 21194, 4112}, {"2", 20176, 21194, 4112}, {"3", 45000, 20000, 40000}};
+    color_pipeline::StreamRenderer rp;
+    rp.on_frame(p, s, 10.0);
+    const auto L = rp.leds().front(), R = rp.leds().back();
+    assert(L.r <= 2 && L.g <= 1 && L.b <= 1);
+    assert(R.r > 20 && R.r > 4 * R.g);
+    // the dark white point: a dim TV white comes out with black_led's ratio, a bright one as before
+    Settings d;
+    d.led_count = 12;
+    d.rise_ms = d.fade_in_ms = d.fade_out_ms = d.smooth_ms = 0;
+    d.cm_on = true;
+    d.cm = {0.7087, 0.118, 0.03, 0.0056, 0.33, 0.07, 0.01, 0, 0.3364};
+    d.hue_internal = true;
+    d.internal_gain = 1.0;
+    auto mean = [&](const Settings& st, uint16_t bri) {
+        huestream::Frame f;
+        f.major = 1;
+        f.colorspace = 1;
+        f.channels = {{"1", 17393, 17813, bri}, {"2", 17393, 17813, bri}, {"3", 17393, 17813, bri}};
+        color_pipeline::StreamRenderer rr;
+        rr.on_frame(f, st, 1.0);
+        double a[3] = {0, 0, 0};
+        for (const auto& c : rr.leds()) { a[0] += c.r; a[1] += c.g; a[2] += c.b; }
+        return std::array<double, 3>{a[0], a[1], a[2]};
+    };
+    Settings dw = d;
+    dw.dark_white = true;
+    dw.dither = true;
+    const auto lo = mean(dw, 12000);   // ~bri 0.18: internal ~8, through cm: a few levels
+    const auto lo0 = mean(d, 12000);
+    assert(lo0[0] / lo0[1] > 1.9);                                     // the pipeline's dim white: red-heavy («κίτρινο»)
+    assert(std::abs(lo[0] / lo[1] - 1.4) < 0.35 && std::abs(lo[2] / lo[1] - 0.85) < 0.3);  // now black_led's ratio
+    Settings dd = d;
+    dd.dither = true;  // the same rounding as dw, only dark_white differs
+    const auto hi = mean(dw, 50000), hi0 = mean(dd, 50000);
+    assert(std::abs(hi[0] - hi0[0]) < 1e-9 && std::abs(hi[2] - hi0[2]) < 1e-9);            // bright: untouched
+    cJSON* j = cJSON_Parse("{\"internal_gain\":3.5,\"dark_white\":true}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    assert(t.internal_gain == 3.5 && t.dark_white);
+    std::printf("[ok] v0.67 gain, glide out of black (worst step %.2f), partly black, dark white %.2f / 1 / %.2f\n", worst, lo[0] / lo[1], lo[2] / lo[1]);
+}
+
+// v0.68: the per-hue table - real Hue values of the saturated test colours (results/tvlearn/20261129T142120Z)
+static void test_hue_fix() {
+    auto internal = [](uint16_t x, uint16_t y, uint16_t b, bool fix) {
+        const auto lamp = color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(x / 65535.0, y / 65535.0, b / 65535.0 * 254.0));
+        static const Settings d;
+        return color_pipeline::hue_to_internal(lamp, 1.0, 1.0, fix ? d.hue_table.data() : nullptr);
+    };
+    auto dist = [](color_pipeline::RGB8 a, double r, double g, double b) {  // chromaticity distance to (r, g, b)
+        const double sa = a.r + a.g + a.b, st = r + g + b;
+        return std::hypot(a.r / sa - r / st, a.g / sa - g / st);
+    };
+    // the TV's blue was internal 0 / 9 / 37: our blue carried red and was less saturated
+    const auto b0 = internal(10075, 6489, 25186, false), b1 = internal(10075, 6489, 25186, true);
+    assert(dist(b1, 0, 9, 37) < 0.6 * dist(b0, 0, 9, 37));
+    assert(b1.r < b0.r);
+    // red stays red (the table is ~0 there), the TV white stays white
+    const auto r0 = internal(45174, 20106, 24929, false), r1 = internal(45174, 20106, 24929, true);
+    assert(std::abs(int(r1.r) - int(r0.r)) <= 3 && std::abs(int(r1.g) - int(r0.g)) <= 3 && std::abs(int(r1.b) - int(r0.b)) <= 3);
+    const auto w0 = internal(17393, 17813, 65535, false), w1 = internal(17393, 17813, 65535, true);
+    assert(std::abs(int(w1.r) - int(w0.r)) <= 4 && std::abs(int(w1.g) - int(w0.g)) <= 4 && std::abs(int(w1.b) - int(w0.b)) <= 4);
+    cJSON* j = cJSON_Parse("{\"hue_fix\":true}");
+    assert(settings::validate_json(j).empty());
+    Settings t;
+    settings::merge_json(t, j);
+    cJSON_Delete(j);
+    assert(t.hue_fix);
+    std::printf("[ok] v0.68 hue fix: blue %.3f -> %.3f from the TV blue, red and white unchanged, JSON\n", dist(b0, 0, 9, 37), dist(b1, 0, 9, 37));
+}
+
+// v0.69: the per-hue table is a setting; its level column makes one hue darker, others untouched; JSON, clamps
+static void test_hue_table() {
+    const auto blue_lamp = color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(10075 / 65535.0, 6489 / 65535.0, 254.0));
+    const auto red_lamp = color_pipeline::srgb_to_led(color_pipeline::xy_bri_to_rgb(45174 / 65535.0, 20106 / 65535.0, 254.0));
+    Settings d;
+    std::array<double, 36> t = d.hue_table;
+    for (int i : {7, 8}) t[3 * i + 2] = 0.7;          // 210° and 240°: 70 % level
+    const auto b0 = color_pipeline::hue_to_internal(blue_lamp, 0.5, 1.0, d.hue_table.data());
+    const auto b1 = color_pipeline::hue_to_internal(blue_lamp, 0.5, 1.0, t.data());
+    const auto r0 = color_pipeline::hue_to_internal(red_lamp, 0.5, 1.0, d.hue_table.data());
+    const auto r1 = color_pipeline::hue_to_internal(red_lamp, 0.5, 1.0, t.data());
+    assert(b1.b < b0.b && b1.b >= int(b0.b * 0.6));
+    assert(r1.r == r0.r && r1.g == r0.g && r1.b == r0.b);
+    cJSON* j = cJSON_CreateObject();
+    cJSON* arr = cJSON_CreateArray();
+    for (int i = 0; i < 36; ++i) cJSON_AddItemToArray(arr, cJSON_CreateNumber(i % 3 == 0 ? 99 : i % 3 == 1 ? 0.1 : 5));
+    cJSON_AddItemToObject(j, "hue_table", arr);
+    assert(settings::validate_json(j).empty());
+    Settings m;
+    settings::merge_json(m, j);
+    cJSON_Delete(j);
+    assert(m.hue_table[0] == 45 && m.hue_table[1] == 0.5 && m.hue_table[2] == 2);  // clamped per column
+    cJSON* bad = cJSON_Parse("{\"hue_table\":[1,2,3]}");
+    assert(!settings::validate_json(bad).empty());
+    cJSON_Delete(bad);
+    std::printf("[ok] v0.69 hue table: blue level %d -> %d with 70 %%, red unchanged, JSON clamps\n", b0.b, b1.b);
+}
+
 int main() {
     test_stream_renderer();
     test_soft_on_off();
     test_smoothing();
     test_js_pair_signature();
     test_white_balance();
+    test_colour_matrix();
     test_tv_lock_rules();
     test_brightness();
     test_custom_lamp_positions();
     test_stream_to_strip();
+    test_black_floor();
+    test_hue_internal();
+    test_black_auto();
+    test_side_match();
+    test_rgbw();
+    test_dither();
+    test_v067();
+    test_hue_fix();
+    test_hue_table();
     std::printf("ALL SHARED PIPELINE TESTS PASSED\n");
     return 0;
 }

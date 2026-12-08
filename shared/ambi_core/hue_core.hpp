@@ -52,6 +52,18 @@ public:
     virtual void note_pair_refused() = 0;
 };
 
+// v0.72: one REST light command (PUT /lights/<id>/state, or /groups/<id>/action for each of its lamps):
+// the TV's LightGroup path, which it takes when it does not stream. -1 = the key was not in the body.
+struct LightCommand {
+    std::string lamp_id;
+    bool from_group = false;
+    int on = -1;             // 0 / 1
+    int bri = -1;            // 1..254
+    double x = -1.0, y = -1.0;
+    int transition_ds = -1;  // transitiontime, in 100 ms
+    std::string src_ip;      // v0.73: who sent it (the TV: JointSpace can find it without a stream)
+};
+
 struct Options {
     std::vector<std::string> lamp_names = {"Bottom-Left", "Bottom-Middle", "Bottom-Right"};
     std::string apiversion = "1.67.0";
@@ -74,6 +86,8 @@ struct Options {
     // PostLamp + EvPostException -> StateRecon), which finds the bridge again and starts a NEW
     // stream. When this returns true for the asking address, GET .../lights/<id> answers 503.
     std::function<bool(const std::string& src_ip)> fail_lamp_check;
+    // v0.72: every light command that changed a known lamp (optional)
+    std::function<void(const LightCommand&)> on_light_command;
 };
 
 class Bridge {
@@ -87,6 +101,13 @@ public:
     // trailing slashes are removed here); body may be empty.
     Response handle(const std::string& method, const std::string& path, const std::string& body,
                     const std::string& src_ip, const std::string& user_agent);
+
+    // v0.73: what a real Hue bridge does when a stream gets no data for ~10 s: stream.active goes back to
+    // false (owner null), with on_stream_active(owner, group, false, lamps) as for the TV's own PUT. The
+    // caller decides when (no frames, no DTLS session). Until v0.72 a stream the TV never closed (standby,
+    // an app switch) stayed «active» for hours, and the TV, finding the area busy, drove the lamps by
+    // single REST commands instead of streaming (2026-12-01 / 12-04). Returns the number of groups released.
+    int release_streams();
 
 private:
     struct Impl;

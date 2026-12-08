@@ -419,6 +419,27 @@ cJSON* apply_light_state_and_ack(Light& l, const std::string& addr_prefix, cJSON
     return arr;
 }
 
+// v0.72: the body of a light / group command as a LightCommand (the keys the strip can use)
+LightCommand light_command_from(const std::string& lamp_id, cJSON* body, bool from_group) {
+    LightCommand c;
+    c.lamp_id = lamp_id;
+    c.from_group = from_group;
+    if (!body) return c;
+    const cJSON* on = cJSON_GetObjectItemCaseSensitive(body, "on");
+    if (cJSON_IsBool(on)) c.on = cJSON_IsTrue(on) ? 1 : 0;
+    const cJSON* bri = cJSON_GetObjectItemCaseSensitive(body, "bri");
+    if (cJSON_IsNumber(bri)) c.bri = std::max(0, std::min(254, bri->valueint));
+    const cJSON* xy = cJSON_GetObjectItemCaseSensitive(body, "xy");
+    if (cJSON_IsArray(xy) && cJSON_GetArraySize(xy) == 2 && cJSON_IsNumber(cJSON_GetArrayItem(xy, 0)) &&
+        cJSON_IsNumber(cJSON_GetArrayItem(xy, 1))) {
+        c.x = std::max(0.0, std::min(1.0, cJSON_GetArrayItem(xy, 0)->valuedouble));
+        c.y = std::max(0.0, std::min(1.0, cJSON_GetArrayItem(xy, 1)->valuedouble));
+    }
+    const cJSON* tt = cJSON_GetObjectItemCaseSensitive(body, "transitiontime");
+    if (cJSON_IsNumber(tt)) c.transition_ds = std::max(0, std::min(600, tt->valueint));
+    return c;
+}
+
 // "/api/<32 hex>/lights/1" -> "/api/<8 hex>.../lights/1"
 std::string path_for_log(const std::string& path) {
     if (path.rfind("/api/", 0) != 0) return path;
@@ -901,6 +922,11 @@ void Bridge::Impl::handle(const Request& req, const std::string& src) {
                     auto it = lights.find(lid);
                     if (it != lights.end()) {
                         cJSON* acks = apply_light_state_and_ack(it->second, "/lights/" + lid + "/state/", body);
+                        if (opts.on_light_command && body) {
+                            LightCommand lc = light_command_from(lid, body, false);
+                            lc.src_ip = src;
+                            opts.on_light_command(lc);
+                        }
                         if (cJSON_GetArraySize(acks) == 0) {
                             cJSON_Delete(acks);
                             send_json(fd, 200, wrap_success(cJSON_CreateObject()));
@@ -923,6 +949,11 @@ void Bridge::Impl::handle(const Request& req, const std::string& src) {
                                 auto lit = lights.find(lid2);
                                 if (lit != lights.end()) {
                                     cJSON* throwaway = apply_light_state_and_ack(lit->second, "", body);
+                                    if (opts.on_light_command) {
+                                        LightCommand lc = light_command_from(lid2, body, true);
+                                        lc.src_ip = src;
+                                        opts.on_light_command(lc);
+                                    }
                                     cJSON_Delete(throwaway);
                                 }
                             }
@@ -1065,6 +1096,20 @@ Bridge::Bridge(Options options, const bridge_identity::Identity& identity, Pairi
     : impl_(new Impl(std::move(options), identity, pairing)) {}
 
 Bridge::~Bridge() { delete impl_; }
+
+int Bridge::release_streams() {
+    int n = 0;
+    for (auto& [gid, g] : impl_->groups) {
+        if (!g.stream_active) continue;
+        const std::string owner = g.stream_owner;
+        g.stream_active = false;
+        g.stream_owner.clear();
+        ++n;
+        AMBI_LOG("[rest] group %s stream.active=false: no stream data (as a Hue bridge does)\n", gid.c_str());
+        if (impl_->opts.on_stream_active) impl_->opts.on_stream_active(owner, gid, false, g.lights);
+    }
+    return n;
+}
 
 Response Bridge::handle(const std::string& method, const std::string& path, const std::string& body,
                         const std::string& src_ip, const std::string& user_agent) {

@@ -761,8 +761,10 @@ static void test_strip_stats_v041() {
         // the page's JSON parses and carries the new keys
         cJSON* j = st.to_json(t0 + 2);
         assert(cJSON_IsTrue(cJSON_GetObjectItem(j, "installed")) && cJSON_IsTrue(cJSON_GetObjectItem(j, "clock_ok")));
-        assert(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(j, "since_install"), "mah")) == 10);
-        assert(cJSON_GetArraySize(cJSON_GetObjectItem(j, "wear")) == 10);
+        // v0.56: the page gets eq_h (3 per LED) and only a mean of the old mAh; no «wear» any more
+        assert(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetObjectItem(j, "since_install"), "eq_h")) == 30);
+        assert(cJSON_IsNumber(cJSON_GetObjectItem(cJSON_GetObjectItem(j, "since_install"), "mah_mean")));
+        assert(!cJSON_GetObjectItem(j, "wear"));
         assert(cJSON_GetArraySize(cJSON_GetObjectItem(j, "episodes")) == 2);
         cJSON_Delete(j);
         // save_if_due: not before kSaveEveryS
@@ -2100,6 +2102,129 @@ static void test_discovery() {
     printf("[ok] discovery: SSDP answered only for Hue searches when on, registry grouped/capped, switch persisted\n");
 }
 
+// ---- v0.55: the eye's trim + saturation on top of the correction ------------------
+static void test_trim_saturation() {
+    using color_pipeline::render_strip;
+    using color_pipeline::RGB8;
+    using color_pipeline::Settings;
+    Settings t;
+    t.led_count = 9;
+    t.rise_ms = 0;
+    t.edge_leds = 0;
+    t.wb_r = 1.0, t.wb_g = 0.5, t.wb_b = 0.5;
+    t.wb_keep_pure = false;
+    const std::vector<RGB8> grey = {{200, 200, 200}, {200, 200, 200}, {200, 200, 200}};
+    const auto base = render_strip(grey, t, nullptr, nullptr);
+    Settings z = t;  // 0 / 0 / 1 = bit-identical
+    z.trim_warm = 0.0, z.trim_green = 0.0, z.saturation = 1.0;
+    {
+        const auto zz = render_strip(grey, z, nullptr, nullptr);
+        for (size_t i = 0; i < zz.size(); ++i) assert(zz[i].r == base[i].r && zz[i].g == base[i].g && zz[i].b == base[i].b);
+    }
+    Settings w = t;
+    w.trim_warm = -1.0;  // warmer: red up, blue down, the white's total drive kept
+    const auto warm = render_strip(grey, w, nullptr, nullptr);
+    const int sb = base[4].r + base[4].g + base[4].b, sw = warm[4].r + warm[4].g + warm[4].b;
+    assert(warm[4].r > base[4].r && warm[4].b < base[4].b && std::abs(sw - sb) <= 2);
+    Settings m = t;
+    m.trim_green = 1.0;  // more magenta: green down
+    const auto mag = render_strip(grey, m, nullptr, nullptr);
+    assert(mag[4].g < base[4].g && mag[4].r > base[4].r);
+    Settings cmw = t;  // on the matrix too
+    cmw.cm_on = true;
+    cmw.cm = {0.8, 0.1, 0.0, 0.0, 0.4, 0.0, 0.0, 0.05, 0.3};
+    const auto cm0 = render_strip(grey, cmw, nullptr, nullptr);
+    cmw.trim_warm = 1.0;  // cooler
+    const auto cm1 = render_strip(grey, cmw, nullptr, nullptr);
+    assert(cm1[4].b > cm0[4].b && cm1[4].r < cm0[4].r);
+    // saturation: 0 = the colour's own grey, 2 = further from it; a grey stays grey
+    Settings s0 = t;
+    s0.wb_g = s0.wb_b = 1.0;
+    const std::vector<RGB8> red = {{200, 40, 40}, {200, 40, 40}, {200, 40, 40}};
+    const auto r1 = render_strip(red, s0, nullptr, nullptr);
+    s0.saturation = 0.0;
+    const auto r0 = render_strip(red, s0, nullptr, nullptr);
+    assert(r0[4].r == r0[4].g && r0[4].g == r0[4].b);
+    s0.saturation = 2.0;
+    const auto r2 = render_strip(red, s0, nullptr, nullptr);
+    assert(r2[4].r >= r1[4].r && r2[4].g < r1[4].g);
+    // settings: clamped, in / out of JSON, validated
+    Settings q;
+    q.trim_warm = 5, q.trim_green = -5, q.saturation = 9;
+    settings::sanitize(q);
+    assert(q.trim_warm == 2.0 && q.trim_green == -2.0 && q.saturation == 2.0);
+    cJSON* j = cJSON_Parse("{\"trim_warm\":-0.4,\"trim_green\":0.2,\"saturation\":1.3}");
+    assert(settings::validate_json(j).empty());
+    Settings back;
+    settings::merge_json(back, j);
+    cJSON_Delete(j);
+    assert(back.trim_warm == -0.4 && back.trim_green == 0.2 && back.saturation == 1.3);
+    cJSON* bad = cJSON_Parse("{\"trim_warm\":3,\"saturation\":-1}");
+    assert(settings::validate_json(bad).size() == 2);
+    cJSON_Delete(bad);
+    printf("[ok] v0.55 trim warm/green (white drive kept, wb and matrix) + saturation, settings\n");
+}
+
+// ---- v0.56: «Χρήση LED» - equivalent full-on hours per channel, charged for the time a colour was SHOWN ----------
+static void test_led_usage() {
+    using color_pipeline::RenderInfo;
+    using color_pipeline::RGB8;
+    color_pipeline::Settings s;
+    s.led_count = 2;
+    std::string file;
+    strip_stats::Storage io{[&] { return file; }, [&](const std::string& t) { file = t; return true; }};
+    strip_stats::Stats st(io);
+    RenderInfo info;
+    const double t0 = 1793500000.0;
+    // red full for 1 s (charged when the next frame comes), then blue half for 2 s, then a pause (not charged)
+    st.add_frame({{255, 0, 0}, {0, 0, 0}}, s, info, t0, 0.04, false);              // nothing charged yet (first frame)
+    for (int i = 1; i <= 25; ++i) st.add_frame({{255, 0, 0}, {0, 0, 0}}, s, info, t0 + i * 0.04, 0.04, false);
+    st.add_frame({{0, 0, 128}, {0, 0, 0}}, s, info, t0 + 1.04, 0.04, false);       // this dt is still the red's
+    for (int i = 1; i <= 50; ++i) st.add_frame({{0, 0, 128}, {0, 0, 0}}, s, info, t0 + 1.04 + i * 0.04, 0.04, false);
+    st.add_frame({{0, 0, 128}, {0, 0, 0}}, s, info, t0 + 100, 90.0, false);       // a pause: not streaming time
+    const auto a = st.all_time();
+    assert(std::fabs(a.leds[0].eq_s[0] - 1.04) < 1e-6);                   // 26 x 0.04 s of full red
+    assert(std::fabs(a.leds[0].eq_s[2] - 2.0 * 128 / 255.0) < 1e-6);     // 50 x 0.04 s of half blue
+    assert(a.leds[0].eq_s[1] == 0.0 && a.leds[1].eq_s[0] == 0.0);        // no idle, black = 0
+    assert(!a.eq_since.empty());
+    // the file keeps them (seconds), a reload has them; an older file (no eq_s) loads as zero
+    st.save();
+    assert(file.find("\"eq_s\"") != std::string::npos && file.find("\"version\":3") != std::string::npos);
+    strip_stats::Stats back(io);
+    assert(std::fabs(back.all_time().leds[0].eq_s[0] - 1.04) < 0.01);
+    std::string old = "{\"version\":2,\"all_time\":{\"since\":\"2026-11-19 15:23:25\",\"stream_s\":10,\"mah\":[5,6]}}";
+    strip_stats::Storage io2{[&] { return old; }, [&](const std::string&) { return true; }};
+    strip_stats::Stats legacy(io2);
+    assert(legacy.all_time().leds.size() == 2 && legacy.all_time().leds[0].eq_s[0] == 0.0 && legacy.all_time().eq_since.empty());
+    // the page: eq_h in hours (r, g, b per LED), the old mAh as a mean, the threshold for the spread
+    cJSON* j = st.to_json(t0 + 101);
+    cJSON* eq = cJSON_GetObjectItem(cJSON_GetObjectItem(j, "all_time"), "eq_h");
+    assert(cJSON_GetArraySize(eq) == 6 && std::fabs(cJSON_GetArrayItem(eq, 0)->valuedouble - 1.04 / 3600) < 1e-4);
+    assert(cJSON_GetObjectItem(j, "eq_min_hours")->valuedouble == 10.0);
+    cJSON_Delete(j);
+    // a reset starts its own count
+    st.reset_since(t0 + 102);
+    assert(st.since_reset().eq_since == strip_stats::local_time(t0 + 102));
+    printf("[ok] v0.56 LED usage: equivalent hours per channel, charged for the shown time, no idle, pause not counted, file + page\n");
+}
+
+// ---- v0.61: the JointSpace corner sample - fresh, ageing, and stale after a scene cut ----------------------------
+static void test_corner_freshness() {
+    color_pipeline::CornerFreshness f;
+    assert(f.factor(10.0, 9.8, 0.5) == 1.0);                        // 0.2 s old: full
+    assert(f.factor(10.5, 10.0, 0.5) == 1.0);                        // 0.5 s old (the worst normal): still full
+    assert(std::fabs(f.factor(11.05, 10.0, 0.5) - 0.5) < 1e-9);      // 1.05 s old: half (0.6 .. 1.5 s)
+    assert(f.factor(11.6, 10.0, 0.5) == 0.0);                        // 1.6 s old: none
+    assert(f.factor(11.7, 11.6, 0.52) == 1.0);                       // a small change: not a cut
+    assert(f.factor(11.74, 11.6, 0.05) == 0.0);                      // a jump 0.52 -> 0.05: a cut; the sample is older
+    assert(f.factor(11.9, 11.6, 0.05) == 0.0);                       // still the old sample
+    assert(f.factor(12.0, 11.95, 0.05) == 1.0);                      // a sample after the cut: back
+    color_pipeline::CornerFreshness g;                                // dark scenes: a tiny absolute change is no cut
+    g.factor(1.0, 0.9, 0.02);
+    assert(g.factor(1.04, 0.9, 0.05) == 1.0);
+    printf("[ok] v0.61 corner freshness: age 0.6..1.5 s, a scene cut drops older side samples\n");
+}
+
 int main() {
     test_huestream_v1_xy();
     test_huestream_v2_rgb();
@@ -2119,6 +2244,9 @@ int main() {
     test_rise_from_shown();
     test_fit_budget();
     test_jointspace_curve();
+    test_trim_saturation();
+    test_led_usage();
+    test_corner_freshness();
     test_wear_aware();
     test_rise_limit();
     test_lamp_inset();

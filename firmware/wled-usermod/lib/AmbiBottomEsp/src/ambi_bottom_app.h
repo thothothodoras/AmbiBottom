@@ -51,6 +51,10 @@ struct Config {
     double link_window_s = 30.0;     // how long a button press allows pairing
     double tv_dtls_limit_s = 3.0;    // the TV's handshake limit (from its decompiled code, not measured)
     double dtls_idle_timeout_s = 5.0;
+    // v0.74.1 (user 2026-12-04 «κάνε τις δικές μου ρυθμίσεις προεπιλογή»): with no saved strip settings (a fresh
+    // install) start from the author's eye-tuned look (first_install_json() in the .cpp) instead of the library
+    // defaults; also what the page's «defaults» shows. An update keeps whatever was saved. The usermod sets it.
+    bool first_install_profile = false;
 };
 
 // The strip settings the usermod exposes (the rest keep the pipeline's
@@ -71,7 +75,16 @@ struct StripConfig {
 
 struct Rgb {
     uint8_t r, g, b;
+    uint8_t w = 0;  // v0.65: the white LED (only with the strip setting rgbw)
 };
+
+// v0.76: the boot intro's length (s) and its colour (sRGB 0..1) at t seconds for strip position u (0 = left end,
+// 1 = right end); black before 0 and after the end.
+// v0.80: length = the user's «Διάρκεια εφέ» (13..20 s): only the end moves (blue | yellow held to length - 1.4 s,
+// the left side dark at length - 0.6, the right at length); the start and the colour changes up to 11.5 s stay.
+constexpr double kIntroLengthDefault = 16.5;  // video 2026-12-06 22:05: the TV's sides ended ~0.7 s before 17.2
+double intro_length_s();  // the default
+void intro_colour(double t, double u, double out[3], double length = kIntroLengthDefault);
 
 // v0.33: the build-time ceiling of budget_ma (AMBI_MAX_BUDGET_MA, default 900 mA).
 double max_budget_ma();
@@ -86,6 +99,7 @@ struct Status {
     bool stream_active = false;      // the TV set stream.active
     bool in_session = false;         // a DTLS session is open
     bool live = false;               // frames are arriving
+    bool rest = false;               // v0.72: no stream, the strip follows the TV's single lamp commands
     double fps = 0.0;
     unsigned long frames = 0;
     int lamps_in_stream = 0;
@@ -161,6 +175,15 @@ public:
     // ---- SSDP (texts only; the caller owns the UDP socket) -------------------
     // Replies to send back to the sender of `datagram` (empty: not for us).
     std::vector<std::string> ssdp_replies(const std::string& datagram);
+    // v0.52: «Ποιος ρωτάει» (who is asking), as on the Linux bridge: SSDP searches (kind "ssdp", what = the
+    // search target, answered = we replied) and description.xml reads (kind "description"), with the
+    // User-Agent; the same asker is counted, not repeated. At most 16 (the oldest goes); text is cut short.
+    // GET /ambi/api/discovery = the Linux page's shape: {available, can_edit:false, hue_only:true, now_ms,
+    // askers:[{ip,kind,what,ua,count,first_ago_ms,last_ago_ms,answered,hue_search}]} (the ESP answers Hue
+    // searches only, there is no switch).
+    void note_asker(const std::string& ip, const std::string& kind, const std::string& what,
+                    const std::string& ua, bool answered);
+    std::string discovery_json();
     // The NOTIFY set, to multicast every ~30 s.
     std::vector<std::string> ssdp_notifies();
 
@@ -178,6 +201,9 @@ public:
     // True when `leds` was filled with new values to show. *release = true once
     // when the stream has been gone long enough to hand the strip back.
     bool poll_leds(double now_s, std::vector<Rgb>& leds, bool* release);
+    // v0.73: once a second from the loop: a stream with no data for kStreamIdleS goes back to
+    // stream.active false, as on a real Hue bridge (see hue_core::Bridge::release_streams)
+    void housekeeping(double now_s);
 
     Status status(double now_s);
     Indicator indicator(double now_s);
@@ -209,10 +235,39 @@ public:
     // builds the CSV itself, so the ESP keeps only ~7 KB. Stops by itself after 10 minutes.
     void capture(bool on);
     std::string capture_json(unsigned long from);
+    // v0.65: the same rows packed for the tools (GET /capture?fmt=bin, application/octet-stream), ~47 B a row
+    // instead of ~150: "AC" 1 (version), on u8, more u8, next u32, lost u32, rows u16, then per row (little
+    // endian) seq u32, t_ms u32, cs u8, n u8, v[15] u16, js_ok u8, js[6] u8. No out[9] / ma (no tool reads them).
+    std::string capture_bin(unsigned long from);
+    static constexpr unsigned kCaptureBinRowsPerReply = 64;
+    // v0.63 (panic #26: a 128-row reply grew a std::string to 16 KB): at most this many rows per reply, "more":true
+    // when there are newer ones - the caller asks again at once
+    static constexpr unsigned kCaptureRowsPerReply = 40;
     void set_night(const Night& n);
     Night night();
     void set_demo(const Demo& demo);
     Demo demo();
+    // v0.76: the boot intro (the TV's Ambilight start-up flow, played by the strip; the ESP is powered by the
+    // TV's USB, so its power-on is the TV's). Frames start after delay_s (0 = now); a TV stream or the TV's lamp
+    // commands end it at once. false = the TV already shows. intro_time(): seconds into it (negative = waiting),
+    // kIntroOff = not playing.
+    // v0.78 (user 2026-12-06): boot_white = the power-on case: the TV's near-black white (the black_mode setting's
+    // black, as for the TV's own floor) before the intro and after it until the TV's stream, at most
+    // intro_white_after seconds after the intro's end (the intro itself is never cut by that timer).
+    bool start_intro(double delay_s, bool boot_white = false);
+    void stop_intro();
+    double intro_time();
+    static constexpr double kIntroOff = -1e9;
+    // v0.78: the intro's brightness, 0.5..3 times the TV-like level (user: the TV's start-up flow is brighter)
+    void set_intro_gain(double gain);
+    void set_intro_white_after(double s);  // default kIntroWhiteAfterS; shorter only for tests
+    void set_intro_length(double s);       // v0.80: 13..20 s, see intro_colour()
+    static constexpr double kIntroWhiteAfterS = 120.0;
+    // v0.78: the boot white's LED levels (0..255, decimals) from the saved strip settings (NVS "strip", "" = the
+    // first-install look), for the usermod to show before Wi-Fi brings the app up; false = black_mode is not
+    // «led» (then nothing is shown before the app).
+    static bool boot_white_levels(const std::string& saved_strip, double out[3]);
+    static uint8_t dither_level(double v, int led, int ch);  // color_pipeline::dither_level, for the usermod
     // The Linux monitor's /api/state shape ("ambilight-monitor/1"), so the
     // same page script draws it.
     std::string page_state_json(const PageInfo& info);
@@ -221,8 +276,25 @@ public:
     // POST /api/settings/strip: partial merge, clamped (settings::merge_json),
     // led_count (the LEDs used) at most WLED's Length, saved under "strip". Returns the HTTP
     // status; *reply = the body; *applied = the settings now in force.
+    // v0.51: {"preview":true, wb_r/wb_g/wb_b/brightness only} applies at once without saving
+    // (422 preview_wb_only for any other key); *previewed = true then (the caller must not
+    // persist anything either). The next normal POST ends the preview: it starts from the SAVED
+    // white balance / brightness (a preview is never saved by another change), then merges.
     int post_strip_settings(const std::string& body, int wled_led_count, std::string* reply,
-                            StripConfig* applied);
+                            StripConfig* applied, bool* previewed = nullptr);
+    // ---- v0.52: «hold a test colour» for the companion's calibration -----------------------
+    // POST {"r","g","b"} (0..255 whole numbers, raw PWM: no brightness, white balance or colour
+    // matrix) + optional "ms" (500..60000, default 30000) shows that colour on every LED used, over
+    // the TV and with the service stopped, until it runs out; {"off":true} ends it. The current
+    // budget still holds: a colour that would need more is scaled down as a whole ("scaled": true).
+    // Reply {"ok":true,"rgb":[r,g,b],"scaled":bool,"ms":n} | {"ok":true,"off":true}; 400 invalid_json,
+    // 422 rgb_0_255 / ms_500_60000. *out = what the caller must show (on = false: stop).
+    struct TestColour {
+        bool on = false;
+        uint8_t r = 0, g = 0, b = 0;
+        int ms = 0;
+    };
+    int post_test_colour(const std::string& body, std::string* reply, TestColour* out);
     // ---- v0.50: three named white-balance slots («Θέσεις μνήμης»), kept on the board ------
     // NVS keys wb_slot1..3, each {"name","wb":[r,g,b],"keep_pure"}. GET shape:
     // {"can_edit","slots":[{"n":1,"name","wb","keep_pure"} | {"n":2,"empty":true}, ...]}.
@@ -232,8 +304,30 @@ public:
     // name, else "Slot N"). load: applied like POST /api/settings/strip with wb_r/g/b +
     // wb_keep_pure (*applied, *strip_changed = true). Reply: the GET shape. 422 slot_1_3 /
     // name_1_24_plain / slot_empty / action_save_load_clear, 400 invalid_json.
+    // v0.53: slots also keep "cm_on" + "cm" (GET shows them; load applies them, an older slot = cm_on
+    // false); save takes optional "values" (strip-settings keys, merged over what is in force, 422
+    // values if invalid); action "copy" with "from":1..3 copies that slot here (422 from_1_3).
     int post_wb_slot(const std::string& body, int wled_led_count, std::string* reply,
                      StripConfig* applied, bool* strip_changed);
+    // v0.55 (user: «η βαθμονόμηση να έχει ένα ενιαίο»): a slot keeps the whole colour profile - also
+    // "brightness", "trim_warm", "trim_green", "saturation" (an older slot: shown as null; loading it sets
+    // the trims to 0 / saturation 1 and keeps the brightness). The slot loaded last (or saved from what is
+    // in force, i.e. without "values") is the REFERENCE: GET adds "active" (0 = none), "preview" and,
+    // with a reference, "modified" (what plays now differs from it). action "reset" (no slot needed) =
+    // load the reference again (409 no_reference). Clearing the reference slot clears the reference.
+    int active_slot() const;
+    void set_active_slot(int n);
+    // ---- v0.55: the companion's remote control («mailbox», RAM only) --------------------------------
+    // GET /ambi/api/companion: {"available":true,"seq":N,"cmd":"start","cmd_age_s","ack":N,
+    //   "phone":{...}|null,"phone_age_s","result":<result_info>|null}. result_info: the usermod's
+    //   JSON about the stored result file (or "").
+    std::string companion_json(const std::string& result_info);
+    // v0.60: also "try" / "untry" / "keep" (+ "slot":1..3 -> "arg" in the GET; 422 slot_1_3), status up to 800 B.
+    // POST {"cmd":"lock"|"start"|"stop"|"cancel"} (the ESP page: a new command, seq + 1) and / or
+    // {"status":{...} (the phone: <= 600 bytes as JSON), "ack":N (the phone took command N)}.
+    // 422 cmd_lock_start_stop_cancel / status_object / status_600 / ack_number / cmd_or_status,
+    // 400 invalid_json, 413 too_big (> 1 KB). Reply: the GET shape without the result.
+    int post_companion(const std::string& body, std::string* reply);
     // ---- v0.37: JointSpace (the TV's own left / top / right zones), read-only ----------
     // Blocking: polls https://<TV>:1926/6/ambilight/processed every ~300 ms on one
     // kept-alive connection (shared/ambi_core/jointspace_fetch), only while the TV

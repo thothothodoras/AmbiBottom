@@ -8,6 +8,7 @@
 //    gaps) instead of globally dimming everything. See PROJECT notes:
 //    "dynamic spatial resolution based on current headroom".
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -86,20 +87,20 @@ struct Settings {
     // Max rise speed per LED channel: 0 -> 255 takes rise_ms. Falls are
     // immediate. 0 = off. Never raises a value above its target, so it can
     // never push the strip over the budget.
-    double rise_ms = 120.0;
+    double rise_ms = 0.0;  // v0.72 default 0 (user 2026-12-03 by eye: the TV's Hue already glides; was 120)
     // v0.42 (user: «δε σβήνει ήρεμα, σβήνει απότομα και ανοίγει»): the strip lights up over
     // fade_in_ms after a start / pause (was rise_ms = 0.12 s), and when the TV's picture goes
     // dark (every LED at most kDarkLevel: Ambilight off, the end of a programme) it fades out
     // over fade_out_ms instead of going black at once. Normal content still falls at once.
     // 0 = as before.
     double fade_in_ms = 800.0;
-    double fade_out_ms = 1500.0;
+    double fade_out_ms = 800.0;  // v0.72 default (user 2026-12-03: 0 = abrupt next to the sides, 800 «είναι οκ»; was 1500)
     // v0.44 (user: «το μαμά Ambilight έχει πιο χαλαρές μεταβάσεις»; the user's video: at a scene cut
     // the factory sides and our strip changed in the same camera frame, but our strip wobbled up /
     // down a little where the factory light moved smoothly): small changes are smoothed with a time
     // constant of up to smooth_ms; the bigger the change, the shorter it gets, and a change of
     // kSmoothBig or more (a scene cut) passes at once. 0 = off (as before).
-    double smooth_ms = 150.0;
+    double smooth_ms = 0.0;  // v0.72 default 0 (same test; was 150)
     // v0.16: where the outer lamps sit on the strip, as a fraction of the
     // strip length from each end (0..0.45). 0 = at the very ends (before
     // v0.16), 0.25 = quarters: with 3 lamps at 25 % / 50 % / 75 % (the
@@ -188,6 +189,61 @@ struct Settings {
     // should not be dimmed by them. Per LED: s = (max - min) / max; the gains act fully below s 0.6 and
     // fade out (smoothstep) up to s 0.95. false = the gains everywhere (v0.48).
     bool wb_keep_pure = true;
+    // v0.52: colour matrix from the calibration (companion): out = cm . in on the linear LED values (row-major
+    // 3x3: cm[0..2] = how much of in r / g / b goes to out r, ...), applied with the brightness, before the
+    // current limit, INSTEAD of the white balance + keep_pure while cm_on. A negative result becomes 0; a result
+    // above full scale scales the whole colour down (the hue is kept). Each entry -2..2; identity = no change.
+    bool cm_on = false;
+    std::array<double, 9> cm = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    // v0.55 (user: «η βαθμονόμηση να έχει ένα ενιαίο»): the eye's fine-tune ON TOP of whatever is in force
+    // (the matrix or the white balance), the same on the ESP page and the companion. trim_warm -2..2
+    // (- warmer, + cooler) and trim_green -2..2 (- greener, + more magenta) scale the output channels
+    // (r, g, b) by exp(ln2·(-w/2 + t/4)), exp(ln2·(-t/2)), exp(ln2·(w/2 + t/4)) - the companion's
+    // formula since v0.12 - and then the whole colour so the white's total drive stays as it was
+    // (the brightness slider alone sets how bright). saturation 0..2 (1 = as the TV sends) moves each
+    // colour away from / toward its own grey (Rec.709 luminance, linear) before the correction.
+    // 0 / 0 / 1 = off = bit-identical to v0.54.
+    double trim_warm = 0.0, trim_green = 0.0, saturation = 1.0;
+    // v0.62 (tvtest 2026-11-26): in a black picture the TV does not switch its Hue lamps off - it sends one fixed
+    // dim warm white (xy 0.308 / 0.323, bri 6 %) to every lamp whose zone is black, while its own sides go dark
+    // (or to a dim cool glow). Through the colour correction that white comes out orange. black_mode: kBlackTv =
+    // as sent (as up to v0.61), kBlackOff = such lamps off, kBlackColour = such lamps get black_r/g/b instead
+    // (lamp level, BEFORE the corrections, 0..255; the default is the TV's own white at that brightness).
+    // v0.64 (tvlearn 2026-11-28, 29 min of normal TV, lamps 1 / 5 vs the JointSpace bottom zones of the sides):
+    // the TV hands a Hue lamp the SQUARE ROOT of its own level (bri = sqrt(internal max / 255), median error
+    // < 0.005) and a colder colour (internal ≈ kHueToInternal · hue, the same on both sides). hue_internal turns
+    // every XY lamp into what the TV gives its own LEDs: colour A · lamp, scaled so its largest channel is bri².
+    bool hue_internal = false;
+    // v0.65 (prepared for the SK6812 RGBW NW strip, OFF until it is measured): rgbw = the strip has a white LED.
+    // w_r / w_g / w_b = the white LED at full, as the fractions of R, G, B at full that give the same light
+    // (placeholders 1 / 1 / 1 until measured); ma_scale_w = the white driver's current relative to one colour
+    // driver. The white is taken out of R, G, B after the current limit, and only where that does not raise the
+    // modelled current (to_rgbw) - so the 810 mA limit holds as it is.
+    bool rgbw = false;
+    // v0.66 (eye test 2026-11-29: the rounded black 2/1/1 = «ροζ», the dithered 1.4 / 1 / 0.85 = «τέλειο»):
+    // dither = the final rounding to 0..255 uses a fixed threshold per LED (spatial dithering: neighbours differ by
+    // one step, the wall mixes them; static, so no flicker at any frame rate). black_led_* = the black as FINAL LED
+    // levels with decimals (black_mode «led»: when every lamp of the frame carries the TV black, no calibration /
+    // brightness on top, dithered the same way).
+    bool dither = false;
+    // v0.67 (colour test 2026-11-29, Ambilight 3: «πολυ χαμηλα τα χρωματα»): internal_gain multiplies the internal
+    // level (bri² × 255) - the TV's own LEDs give far more light per level than this strip; 1..8. dark_white = the
+    // low-level white point (dark_white_point in color_pipeline.cpp).
+    double internal_gain = 1.0;
+    bool dark_white = false;
+    // v0.68 (40 saturated colours, 10 s each, results/tvlearn/20261129T142120Z): the 3×3 matrix leaves green -> blue
+    // up to 22 % less saturated and up to 22° off in hue; hue_fix = a 12-node table per hue (shift + saturation
+    // gain) after the matrix (Settings::hue_table since v0.69). Saturated colours 0.087 -> 0.029 (median), natural content unchanged.
+    bool hue_fix = false;
+    // v0.69 (eye A/B 2026-11-29: «το κίτρινο έγινε λίγο κόκκινο, το γαλάζιο ήθελε λίγο πιο σκοτεινό, το ίδιο και το
+    // μπλε, κίτρινο στο δέρμα»): the per-hue table is a setting, tuned live; per node (every 30° of input hue):
+    // hue shift (°, −45..45), saturation gain (0.5..2), level gain (0.3..2: that hue brighter / darker).
+    std::array<double, 36> hue_table = {0, 1.0, 1,  -2, 1.0, 1,   0, 1.0, 1,    9, 1.0, 1,   11, 1.08, 1, 8, 1.25, 1,
+                                        -1, 1.22, 1, -6, 1.14, 1, -8, 1.15, 1, 15, 1.05, 1, 21, 1.03, 1, 12, 1.0, 1};
+    double black_led_r = 1.4, black_led_g = 1.0, black_led_b = 0.85;
+    double w_r = 1.0, w_g = 1.0, w_b = 1.0, ma_scale_w = 1.0;
+    int black_mode = 0;
+    int black_r = 13, black_g = 17, black_b = 27;
     // v0.49 (user: «αν κάποιος έχει ένα USB θα πρέπει να υπολογίσουμε και το ρεύμα του ESP»): the board's
     // own current when it shares the strip's USB port; the strip may then use current_budget_ma minus
     // this. 0 = the board has its own port (the reference install). Set by the ESP's device settings;
@@ -235,6 +291,30 @@ constexpr int kLayoutTv = 0, kLayoutInset = 1, kLayoutCustom = 2;
 // True when strip_layout is custom AND lamp_positions fits this lamp count.
 bool custom_layout_active(const Settings& s, int lamp_count);
 // auto = lamps 1/5 with 5 lamps, else the JointSpace zones touching the bottom (left[0], right[last])
+constexpr int kBlackTv = 0, kBlackOff = 1, kBlackColour = 2;  // v0.62
+constexpr int kBlackAuto = 3;
+constexpr int kBlackLed = 4;  // v0.66: black_led_r/g/b as final LED levels (decimals, dithered)
+// v0.66: one channel value (0..255, decimals) -> 0..255 with the fixed spatial threshold of LED i, channel ch
+uint8_t dither_level(double v, int led, int ch);  // v0.65: as the TV sends with hue_internal (it becomes ~1 / 255 there), the colour without
+// v0.64: the mean of the left (lamp 1) and right (lamp 5) fits of results/tvlearn/20261128T151125Z
+constexpr double kHueToInternal[3][3] = {{1.1914, -0.0395, 0.1052}, {-0.1618, 1.0998, 0.0836}, {-0.0296, -0.0603, 0.8112}};
+// v0.64: a lamp (linear LED level, as srgb_to_led(xy_bri_to_rgb(...))) and its Hue bri 0..1 -> the internal level
+// table = the 36 numbers of Settings::hue_table, or nullptr (no per-hue correction)
+RGB8 hue_to_internal(RGB8 lamp, double bri01, double gain = 1.0, const double* table = nullptr);
+struct RGBW8 {
+    uint8_t r, g, b, w;
+};
+// v0.65: one LED level -> R, G, B, W (w = 0 when s.rgbw is off, or when the white would draw more current)
+RGBW8 to_rgbw(RGB8 c, const Settings& s);
+// v0.65: how close a corner lamp (XY + bri, 16 bit) turned «internal» is to the TV's own zone next to it:
+// d = chromaticity distance (r/sum, g/sum), level = our max / the zone's max. false when the zone is too dark
+// (max < 12: too few levels for a colour) or the lamp is off.
+bool side_match(uint16_t x16, uint16_t y16, uint16_t bri16, RGB8 zone, double& d, double& level,
+                const double* table = nullptr);
+const char* black_mode_name(int m);  // "tv" | "off" | "colour" | "auto" | "led"
+int black_mode_from(const std::string& s, int fallback);
+// v0.62: the TV's fixed «black» Hue value (XY + bri, raw 16-bit): measured 20176 / 21194 / 4112 for minutes
+bool is_tv_black_floor(uint16_t x16, uint16_t y16, uint16_t bri16);
 constexpr int kEdgeAuto = 0, kEdgeLamps = 1, kEdgeJointSpace = 2, kEdgeNone = -1;
 const char* strip_layout_name(int m);  // "tv" | "inset" | "custom"
 int strip_layout_from(const std::string& s, int fallback);
@@ -278,6 +358,18 @@ struct Corners {
     double weight = 1.0;
 };
 
+// v0.61 (independent review 2026-11-26): the JointSpace corner colour arrives ~3 times a second, the Hue frames 25
+// times: an old side sample must not paint the corners after the picture changed. factor() (0..1) multiplies the
+// corner weight (measured 2026-11-06: no normal sample is older than 0.5 s): 1 while the sample is at most kFreshS old, falling to 0 at kStaleS; and 0 for a sample taken
+// before the last scene cut (a jump of the Hue frame's mean level), until a newer one arrives.
+struct CornerFreshness {
+    static constexpr double kFreshS = 0.6, kStaleS = 1.5;  // samples are 0.16 s old typically, 0.35-0.5 s at most
+    static constexpr double kCutRel = 0.6, kCutAbs = 0.06;  // relative + absolute jump of the mean level (0..1)
+    double last_level = -1.0, cut_time = -1e9;
+    // hue_level: mean of the frame's lamps, 0..1 (any monotonic brightness measure)
+    double factor(double now, double js_sample_time, double hue_level);
+};
+
 // What render_strip() did, for the monitor.
 struct RenderInfo {
     int used_anchors = 0;
@@ -294,6 +386,8 @@ struct RenderInfo {
     double peak_offset_leds = 0.0;
     // v0.33: the wear weights took part in this frame's limiting.
     bool wear_applied = false;
+    // v0.62: lamps of this frame that carried the TV's «black» value (replaced when black_mode is not kBlackTv)
+    int black_lamps = 0;
 };
 
 // v0.33 wear-aware limiter (Settings::wear_strength).

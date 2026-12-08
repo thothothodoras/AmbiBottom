@@ -15,7 +15,7 @@ AmbiBottom usermod pretends to be a Philips Hue bridge; the TV's own
 > this works with. You are wiring LEDs to a TV's USB port: read **Safety** first.
 > Use at your own risk.
 
-**Status: beta (v0.50).** Runs every day on one TV (Philips 65OLED707/12, Android TV
+**Status: beta (v0.80).** Runs every day on one TV (Philips 65OLED707/12, Android TV
 11) with an M5Stack AtomS3 Lite and a 39-LED strip. Other Philips TVs with
 *Ambilight+hue* in their settings should work the same way, but have not been tried.
 
@@ -25,13 +25,21 @@ AmbiBottom usermod pretends to be a Philips Hue bridge; the TV's own
   (the TV sends three bottom colours; the strip blends between them, and with the
   TV's API credentials (optional, see JointSpace below) the corners match the
   factory sides).
-- A web page on the board (`http://<board>/ambi`, English; Greek at `/ambi/el`, works on a phone): live view of all four sides,
+- A web page on the board (`http://<board>/ambi`, English; a self-built firmware also has Greek at `/ambi/el`; works on a phone): live view of all four sides,
   Start / Stop, strip and current settings, device settings, security check,
   one-click **Diagnosis** (with a "black box" that records what ran out of memory before a
   crash), Hue capture for testing, LED wear log, white balance (that keeps pure colours pure), a
   **camera calibration** card (match the strip's white to the TV's sides with a phone photo or
   live camera) with three **calibration slots** on the board, and an **Ambi** button in
   WLED's own top bar.
+- Colours that match the factory sides: the strip turns the TV's Hue colours back into what
+  the TV gives its own LEDs, with a per-hue correction, an LED black and dithering for dark
+  tones, and colour slots on the board. A fresh install starts with the tuned look of the
+  author's TV and strip.
+- Keeps working when the TV falls back from streaming to single lamp commands (the page tells
+  you, and what to do).
+- A start-up effect: when the TV is switched on, the strip plays the TV's start-up colours with
+  its sides, then a dim white until the picture arrives (adjustable delay, length, brightness).
 - A hard current limit (the TV's USB port is small), soft on / off, night limit.
 - Everything local: no cloud, no account, no internet needed.
 
@@ -52,9 +60,9 @@ Wiring, parts and power: [docs/HARDWARE.md](docs/HARDWARE.md).
 
 | Board | State |
 |---|---|
-| M5Stack AtomS3 Lite (ESP32-S3, 8 MB) | **tested**; `AmbiBottom_..._ESP32-S3_8MB.bin`, page in English and Greek |
+| M5Stack AtomS3 Lite (ESP32-S3, 8 MB) | **tested**; `AmbiBottom_..._ESP32-S3_8MB.bin` (English page; Greek in a build with `AMBIBOTTOM_PAGE_EL=1`, the default) |
 | other ESP32-S3 boards / controllers with 8 MB flash | should work with the same firmware if the strip's data pin is one the page offers; untested |
-| classic ESP32 controllers with 4 MB flash (e.g. many USB-C WLED controllers, data on GPIO16 / GPIO2) | **builds, untested on hardware**: `AmbiBottom_..._ESP32_4MB.bin`, English page only, WLED's "1.8 MB firmware / 256 KB files" layout (a first install over USB: that layout's partitions file) |
+| classic ESP32 controllers with 4 MB flash (e.g. many USB-C WLED controllers, data on GPIO16 / GPIO2) | **not in v0.80**: the firmware no longer fits WLED's 1.8 MB slot; v0.50 had a 4 MB build. Needs trimming first |
 | ESP32-C3 | not yet |
 
 Whatever the board: power the strip from a source that can give the current limit you set
@@ -108,8 +116,7 @@ watches the TV's own glow and the strip's glow with the phone's camera, and comp
 colour correction so the bottom matches the factory sides; you preview it, fine-tune the
 white by eye and keep it in one of the 3 memory slots. Use Chrome on Android, on the same
 Wi-Fi as the TV and the ESP. Nothing leaves the browser except the requests to your own
-ESP and TV. The correction and the slots need firmware newer than v0.50 (next release);
-with v0.50 the page only measures.
+ESP and TV.
 
 ## How it works
 
@@ -122,7 +129,7 @@ with v0.50 the page only measures.
   press, groups, the TV's lamp checks), Hue Entertainment over DTLS-PSK.
 - **Colour pipeline** (`shared/ambi_core`): lamps → LEDs along the strip, the TV's
   lamp positions, corners from JointSpace, current limit with "peaks" that stay
-  bright, soft start / fade, adaptive smoothing.
+  bright, soft start / fade, the TV's colours turned back into its own LED colours.
 - **WLED usermod** (`firmware/wled-usermod`): web page and API under `/ambi`, the
   strip through WLED's realtime mode, WLED's own effects for the optional demo.
 - A **Linux bridge** (`src/`) does the same on a Linux box and sends to any WLED over

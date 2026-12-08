@@ -83,6 +83,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .inputs-chip .chip-src{display:inline-flex;align-items:center;gap:6px}
 .inputs-chip b{font-weight:650;color:#e3eefa;font-variant-numeric:tabular-nums;min-width:4.2em;text-align:left}
 .source-dot.warn{background:#ff8a72;box-shadow:0 0 8px #ff8a7299}
+.source-dot.rest{background:#f2ae65;box-shadow:0 0 8px #f2ae6599}
 .inputs-chip .chip-sep{width:1px;height:14px;background:#33445c}
 .chip-conn{display:inline-flex;align-items:center;gap:6px;color:#c9d7e8}
 .chip-conn.offline .signal{background:#e0777c;box-shadow:0 0 6px #b94854}
@@ -246,7 +247,9 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .wear-bar i{flex:1;min-width:0;border-radius:2px;background:#26344c;position:relative}
 .wear-bar i.top::after{content:'';position:absolute;left:50%;bottom:-7px;width:4px;height:4px;margin-left:-2px;border-radius:50%;background:#f2ae65}
 .wear-legend{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:10px;color:#7f93ad;margin:10px 0 14px}
-.wear-scale{display:inline-flex;align-items:center;gap:6px}.wear-scale i{display:inline-block;width:60px;height:6px;border-radius:3px;background:linear-gradient(90deg,#24456e,#3f9fb0,#e7b05c,#e8604f)}
+.wear-scale{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:center}.wear-scale i{display:inline-block;width:14px;height:6px;border-radius:3px;margin-left:4px}
+.u0{background:#3f9f86}.u1{background:#d8c25a}.u2{background:#e8924f}.u3{background:#e8604f}
+.wear-bar i{cursor:pointer}
 .log-totals{font-size:11px;color:#a9bbd0;line-height:1.6}.log-totals b{color:#e3eefa;font-weight:650}
 .log-top{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 4px;font-size:10px;color:#8fa4bd}
 .log-top span{font-size:10px;border:1px solid #3a4a5a;border-radius:6px;padding:4px 6px;color:#cfdbe9;background:#132033}
@@ -370,6 +373,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
           <button type="button" data-bottom="zones" aria-pressed="false">Ζώνες<small id="bottomZonesLabel">3</small></button>
           <button type="button" data-bottom="leds" aria-pressed="false" title="28 θέσεις LED, όσες η πάνω πλευρά">Θέσεις<small>28</small></button>
           <button type="button" data-bottom="strip" aria-pressed="false" title="Η ταινία ακριβώς όπως πάει στο WLED">Ταινία<small id="stripLabel">—</small></button>
+          <button type="button" data-bottom="internal" aria-pressed="false" title="Οι λάμπες όπως τα εσωτερικά της TV, στην κλίμακα των πλευρών">Εσωτερικά<small>=</small></button>
         </div>
       </div>
       <div class="toggles">
@@ -384,6 +388,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
       <p>Μόνο για την οθόνη · τα δεδομένα και η TV δεν αλλάζουν. Σχετικό προφίλ Cast · σταθερό λευκό JointSpace 23 · προσεγγιστική αντιστοίχιση Hue, όχι φυσική βαθμονόμηση.</p>
     </div>
     <div class="message-row" id="modeNote"></div>
+    <div class="message-row" id="matchNote"></div>
   </div>
 
   <aside class="side-panel">
@@ -418,13 +423,13 @@ button:disabled{opacity:.45;cursor:not-allowed}
     <div class="diagnostic-grid"><div><span>Σχήμα API</span><strong id="schema">—</strong></div><div><span>JointSpace layers</span><strong id="layers">—</strong></div><div><span>HueStream colorspace</span><strong id="colorspace">—</strong></div><div><span>Malformed frames</span><strong id="badFrames">—</strong></div><div><span>Ενημέρωση browser</span><strong id="browserAge">—</strong></div><div><span>Προέλευση δεδομένων</span><strong id="origin">—</strong></div></div>
   </div>
   <div class="panel strip-log-panel" id="stripLogPanel">
-    <div class="panel-top"><div><div class="eyebrow">LOG</div><h2>Καταπόνηση LED &amp; συμβιβασμοί</h2></div>
-      <div class="mode-switch log-switch" role="group" aria-label="Ποια σύνολα"><button type="button" data-logscope="since_reset" class="selected" aria-pressed="true">Από το reset</button><button type="button" data-logscope="since_install" aria-pressed="false">Από την τοποθέτηση</button><button type="button" data-logscope="all_time" aria-pressed="false">Από πάντα</button></div></div>
-    <div class="wear-bar" id="wearBar" aria-label="Καταπόνηση ανά LED (εκτιμώμενα mAh)"></div>
-    <div class="wear-legend"><span>LED 1</span><span class="wear-scale"><i></i>λίγο → πολύ (mAh)</span><span id="wearLast">—</span></div>
+    <div class="panel-top"><div><div class="eyebrow">LOG</div><h2>Χρήση LED &amp; συμβιβασμοί</h2></div>
+      <div class="mode-switch log-switch" role="group" aria-label="Ποια σύνολα"><button type="button" data-logscope="since_reset" aria-pressed="false">Από το reset</button><button type="button" data-logscope="since_install" class="selected" aria-pressed="true">Από την τοποθέτηση</button><button type="button" data-logscope="all_time" aria-pressed="false">Από πάντα</button></div></div>
+    <div class="wear-bar" id="wearBar" aria-label="Χρήση ανά LED: απόκλιση από τη μέση χρήση της ταινίας"></div>
+    <div class="wear-legend"><span>LED 1</span><span class="wear-scale">από τη μέση: <i class="u0"></i>έως 10 % <i class="u1"></i>10–20 <i class="u2"></i>20–35 <i class="u3"></i>πάνω από 35 %</span><span id="wearLast">—</span></div>
     <div class="log-totals" id="logTotals">Αναμονή δεδομένων…</div>
     <details class="log-more" id="logMore">
-      <summary>Λεπτομέρειες: πιο φορτωμένα LED, επεισόδια, μέρες, μηδενισμός</summary>
+      <summary>Λεπτομέρειες: ανά LED, επεισόδια, μέρες, μηδενισμός</summary>
       <div class="log-top" id="logTop"></div>
       <details class="log-episodes" id="logEpisodes" open>
         <summary>Ιστορικό συμβιβασμών <span id="logEpCount">0</span></summary>
@@ -437,7 +442,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
       </details>
       <div class="actions log-actions"><button id="logReset" type="button" class="ghost-btn" disabled>Μηδενισμός «από το reset»</button><button id="logInstall" type="button" class="ghost-btn" disabled>Η ταινία τοποθετήθηκε / αλλάχτηκε τώρα</button><span id="logNote" class="log-note"></span></div>
       <p class="disclaimer" id="logInstallNote">—</p>
-      <p class="disclaimer">Εκτιμήσεις από το ίδιο μοντέλο ρεύματος με το όριο (mA ανά LED της ρύθμισης), όχι μέτρηση. Τα «από πάντα» δεν μηδενίζονται ποτέ από τη σελίδα. Αποθήκευση στο <code>strip_stats.json</code> κάθε λεπτό και στην έξοδο.</p>
+      <p class="disclaimer">Χρήση = ισοδύναμες ώρες στο 100 % για κάθε χρώμα κάθε LED, από τις τιμές που στάλθηκαν στην ταινία (μετά από κάθε διόρθωση), για όσο έμεινε αναμμένο κάθε χρώμα: 2 ώρες στο 50 % = 1 ώρα. Μετράει μόνο όσο στέλνει η TV. Δεν είναι μέτρηση φθοράς ούτε πρόβλεψη ζωής. Τα «από πάντα» δεν μηδενίζονται ποτέ από τη σελίδα. Αποθήκευση στο <code>strip_stats.json</code> κάθε λεπτό και στην έξοδο.</p>
     </details>
   </div>
 </section>
@@ -472,12 +477,28 @@ button:disabled{opacity:.45;cursor:not-allowed}
       <div class="panel-top"><div><div class="eyebrow">ΤΑΙΝΙΑ LED</div><h2 id="stripSettingsTitle">Ταινία LED &amp; ρεύμα</h2></div><a class="subtle-label" href="/ambi/settings">Σελίδα ρυθμίσεων (φωτεινότητα, θέσεις λαμπών) →</a></div>
       <form id="stripForm" novalidate>
         <div class="fields">
-          <div><label for="setMaPerLed">mA ανά LED σε πλήρες λευκό</label>
-            <input id="setMaPerLed" name="ma_per_led_full_white" type="number" min="1" max="200" step="0.1" inputmode="decimal" disabled>
-            <span class="hint warn" id="hintMaPerLed">Το 45 μετρήθηκε στην ταινία αναφοράς (BTF WS2812B ECO 30 LED/m, ~44 mA). Άλλη ταινία: μέτρησέ την (README: «Measuring mA per LED»).</span></div>
           <div><label for="setBudget">Όριο ρεύματος ταινίας (mA)</label>
             <input id="setBudget" name="current_budget_ma" type="number" min="0" max="900" step="10" inputmode="numeric" disabled>
             <span class="hint">Σκληρό όριο, μόνο για τα LED. Τροφοδοτικό 900 mA → 800 αφήνει περιθώριο.</span></div>
+          <div id="fieldHueInt"><label for="setHueInt">Χρώματα όπως τα εσωτερικά της TV</label>
+            <select id="setHueInt" name="hue_internal" disabled><option value="false">Όχι</option><option value="true">Ναι</option></select></div>
+          <div id="fieldGain"><label for="setGain">Ενίσχυση εσωτερικών χρωμάτων (1–8)</label>
+            <input id="setGain" name="internal_gain" type="number" min="1" max="8" step="0.1" inputmode="decimal" disabled>
+            <span class="hint">Με «Χρώματα όπως τα εσωτερικά»: ίδια καμπύλη με την TV, περισσότερο φως. Ταίριαξε με τα πλαϊνά.</span></div>
+          <div id="fieldHueFix"><label for="setHueFix">Διόρθωση ανά απόχρωση (καθαρά χρώματα)</label>
+            <select id="setHueFix" name="hue_fix" disabled><option value="false">Όχι</option><option value="true">Ναι</option></select></div>
+          <div id="fieldBlack"><label for="setBlackMode">Όταν η εικόνα είναι μαύρη</label>
+            <select id="setBlackMode" name="black_mode" disabled><option value="tv">Όπως το στέλνει η TV</option><option value="off">Σβηστή</option><option value="led">Τελικό χρώμα LED (δεκαδικά)</option></select>
+            <span class="hint">Στο μαύρο η TV στέλνει ένα σταθερό αχνό λευκό (βγαίνει πορτοκαλί). Σταθερό χρώμα: μπαίνει το χρώμα από κάτω. Αυτόματα: όπως η TV με «Χρώματα όπως τα εσωτερικά», αλλιώς το χρώμα.</span></div>
+          <div id="fieldBlackLed"><label for="setBlackLR">Τελικό χρώμα LED στο μαύρο: R / G / B (0–16)</label>
+            <span class="wb-row"><input id="setBlackLR" name="black_led_r" type="number" min="0" max="16" step="0.05" inputmode="decimal" aria-label="R" disabled><input id="setBlackLG" name="black_led_g" type="number" min="0" max="16" step="0.05" inputmode="decimal" aria-label="G" disabled><input id="setBlackLB" name="black_led_b" type="number" min="0" max="16" step="0.05" inputmode="decimal" aria-label="B" disabled></span>
+            <span class="hint">Για «Τελικό χρώμα LED». Δοκιμή 29/11: 1.4 / 1 / 0.85.</span></div>
+        </div>
+        <details class="fold adv-fold"><summary>Για προχωρημένους</summary>
+        <div class="fields">
+          <div><label for="setMaPerLed">mA ανά LED σε πλήρες λευκό</label>
+            <input id="setMaPerLed" name="ma_per_led_full_white" type="number" min="1" max="200" step="0.1" inputmode="decimal" disabled>
+            <span class="hint warn" id="hintMaPerLed">Το 45 μετρήθηκε στην ταινία αναφοράς (BTF WS2812B ECO 30 LED/m, ~44 mA). Άλλη ταινία: μέτρησέ την (README: «Measuring mA per LED»).</span></div>
           <div><label for="setLedCount">Πλήθος LED</label>
             <input id="setLedCount" name="led_count" type="number" min="1" max="1000" step="1" inputmode="numeric" disabled>
             <span class="hint">Ίδιο με το «Length» στο WLED.</span></div>
@@ -493,12 +514,6 @@ button:disabled{opacity:.45;cursor:not-allowed}
           <div><label for="setFadeIn">Ομαλό άναμμα (ms)</label>
             <input id="setFadeIn" name="fade_in_ms" type="number" min="0" max="10000" step="100" inputmode="numeric" disabled>
             <span class="hint">Όταν ξεκινά η εικόνα της TV (ή μετά από Start / διακοπή), η ταινία ανάβει σιγά σιγά σε τόσο χρόνο. 0 = όπως πριν (rise_ms).</span></div>
-          <div class="wb-field"><label>Ισορροπία λευκού (R / G / B)</label>
-            <span class="wb-row"><input id="setWbR" name="wb_r" type="number" min="0.2" max="1" step="0.01" inputmode="decimal" disabled aria-label="R"><input id="setWbG" name="wb_g" type="number" min="0.2" max="1" step="0.01" inputmode="decimal" disabled aria-label="G"><input id="setWbB" name="wb_b" type="number" min="0.2" max="1" step="0.01" inputmode="decimal" disabled aria-label="B"></span>
-            <span class="hint">Πόσο από κάθε χρώμα (0.2–1). Η ταινία βγάζει «κρύο» λευκό (μπλε) δίπλα στα LED της TV· για πιο ζεστό λευκό, κατέβασε το B (π.χ. 0.75) και λίγο το G (π.χ. 0.9). 1 / 1 / 1 = όπως πριν.</span></div>
-          <div><label for="setWbKeep">Ισορροπία λευκού στα καθαρά χρώματα</label>
-            <select id="setWbKeep" name="wb_keep_pure" disabled><option value="true">Κράτα τα καθαρά χρώματα</option><option value="false">Παντού</option></select>
-            <span class="hint">«Κράτα»: η ισορροπία λευκού διορθώνει λευκά, γκρι και απαλά χρώματα, αλλά δεν αδυνατίζει ένα καθαρό μπλε, κόκκινο ή κίτρινο. «Παντού» = όπως στη v0.48.</span></div>
           <div><label for="setSmooth">Ομαλότητα μικρών αλλαγών (ms)</label>
             <input id="setSmooth" name="smooth_ms" type="number" min="0" max="2000" step="10" inputmode="numeric" disabled>
             <span class="hint">Οι μικρές αυξομειώσεις γίνονται σιγά σιγά (σαν το εργοστασιακό Ambilight)· όσο μεγαλύτερη η αλλαγή τόσο πιο γρήγορα, και μια αλλαγή σκηνής περνά αμέσως. Μεγαλύτερο = πιο «χαλαρό». 0 = όπως πριν.</span></div>
@@ -516,10 +531,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
             <span class="hint">Πόσα δευτερόλεπτα κάνει μια πλήρης κίνηση πέρα-δώθε. Αργά (π.χ. 300) για να μη φαίνεται στον τοίχο.</span></div>
           <div><label for="setPeakPoints">Πλήθος κορυφών (0 = στις λάμπες)</label>
             <input id="setPeakPoints" name="peak_points" type="number" min="0" max="12" step="1" inputmode="numeric" disabled>
-            <span class="hint" id="hintPeakPoints">0 = οι κορυφές του ορίου είναι στις λάμπες, όπως πριν. 2–8 = τόσες κορυφές σε ίσες αποστάσεις πάνω στην ταινία, όχι στις λάμπες. Με τις κυλιόμενες κορυφές κινούνται όλες μαζί. Με χαμηλή «Έμφαση κορυφών» (0.2–0.3) γίνονται λίγο πιο φωτεινά σημεία που κινούνται αργά. Δρα μόνο όταν το καρέ δεν χωράει στο όριο. Δεν έχει δοκιμαστεί με το μάτι στην ταινία.</span></div>
-          <div><label for="setLayout">Διάταξη λαμπών στην ταινία</label>
-            <select id="setLayout" name="strip_layout" disabled><option value="tv">Όπως τις βλέπει η TV (v0.30)</option><option value="inset">Μέσα από τις άκρες (όπως ως τη v0.29)</option></select>
-            <span class="hint" id="hintLayout">Όπως τις βλέπει η TV: οι κάτω λάμπες (Λ2–Λ4 με 5 λάμπες, όλες με 3) απλώνονται από άκρη σε άκρη της ταινίας, και στα ακριανά LED μπαίνει λίγο «χρώμα άκρης» (πλευρά της TV). Μέσα από τις άκρες: ακριβώς η v0.29 (θέση ακριανών, λάμπες στις άκρες, γωνίες).</span></div>
+            <span class="hint" id="hintPeakPoints">0 = οι κορυφές του ορίου είναι στις λάμπες. 2–8 = τόσες κορυφές σε ίσες αποστάσεις στην ταινία. Δρα μόνο όταν το καρέ δεν χωράει στο όριο.</span></div>
           <div id="fieldEdgeSource"><label for="setEdgeSource">Χρώμα άκρης: από πού</label>
             <select id="setEdgeSource" name="edge_source" disabled><option value="auto">Αυτόματα</option><option value="lamps">Λάμπες Λ1 / Λ5</option><option value="jointspace">JointSpace (κάτω ζώνη πλευράς)</option></select>
             <span class="hint" id="hintEdgeSource">Αυτόματα: με 5 λάμπες οι Λ1 / Λ5 (η TV τις δίνει στις πλευρές), με 3 λάμπες το JointSpace.</span></div>
@@ -529,6 +541,15 @@ button:disabled{opacity:.45;cursor:not-allowed}
           <div id="fieldEdgeStrength"><label for="setEdgeStrength">Χρώμα άκρης: ένταση (0–1) <output id="setEdgeStrengthValue" for="setEdgeStrength"></output></label>
             <input id="setEdgeStrength" name="edge_strength" type="range" min="0" max="1" step="0.05" disabled>
             <span class="hint" id="hintEdgeStrength">Πόσο από το χρώμα άκρης παίρνει το πρώτο LED. 0.5 = μισό-μισό με τη λάμπα. 1 = μόνο το χρώμα άκρης.</span></div>
+          <div id="fieldDarkWhite"><label for="setDarkWhite">Λευκό στα πολύ σκοτεινά</label>
+            <select id="setDarkWhite" name="dark_white" disabled><option value="false">Όπως η διόρθωση</option><option value="true">Όπως το μαύρο LED</option></select></div>
+          <div id="fieldRgbw"><label for="setRgbw">Ταινία με λευκό LED (RGBW)</label>
+            <select id="setRgbw" name="rgbw" disabled><option value="false">Όχι</option><option value="true">Ναι</option></select>
+            <span class="wb-row"><input id="setWR" name="w_r" type="number" min="0.05" max="1" step="0.01" aria-label="W R" disabled><input id="setWG" name="w_g" type="number" min="0.05" max="1" step="0.01" aria-label="W G" disabled><input id="setWB" name="w_b" type="number" min="0.05" max="1" step="0.01" aria-label="W B" disabled></span>
+            <span class="hint">Μόνο για SK6812 RGBW (WLED: τύπος RGBW, Auto white: None). R / G / B = το λευκό LED σε μέρη του R, G, B.</span></div>
+          <div id="fieldDither"><label for="setDither">Dithering στα σκοτεινά</label>
+            <select id="setDither" name="dither" disabled><option value="false">Όχι</option><option value="true">Ναι</option></select>
+            <span class="hint">Ναι: τα γειτονικά LED διαφέρουν κατά ένα βήμα και ο τοίχος τα ανακατεύει: ενδιάμεσα χρώματα, χωρίς τρεμόπαιγμα.</span></div>
           <div id="fieldInset"><label for="setInset">Θέση ακριανών λαμπών (0–0.45)</label>
             <input id="setInset" name="lamp_inset" type="number" min="0" max="0.45" step="0.01" inputmode="decimal" disabled>
             <span class="hint" id="hintInset">Πόσο μέσα από κάθε άκρη της ταινίας μπαίνει η πρώτη και η τελευταία λάμπα. 0.25 = στα τέταρτα, 0 = στις άκρες. Πιο έξω από αυτές κρατιέται το χρώμα της ακριανής λάμπας.</span></div>
@@ -553,6 +574,21 @@ button:disabled{opacity:.45;cursor:not-allowed}
           <div><label for="setLossBlack">Χάθηκε το stream: μαύρο για (s)</label>
             <input id="setLossBlack" name="loss_black_s" type="number" min="0" max="3600" step="5" inputmode="numeric" disabled>
             <span class="hint">Τόσα δευτερόλεπτα στέλνει μαύρο, μετά σταματά και το WLED πάει στο δικό του preset (βάλε το preset του WLED σε off, βλ. README).</span></div>
+        </div>
+        </details>
+        <div hidden>
+          <div><label for="setWbKeep">Ισορροπία λευκού στα καθαρά χρώματα</label>
+            <select id="setWbKeep" name="wb_keep_pure" disabled><option value="true">Κράτα τα καθαρά χρώματα</option><option value="false">Παντού</option></select>
+            <span class="hint">«Κράτα»: η ισορροπία λευκού διορθώνει λευκά, γκρι και απαλά χρώματα, αλλά δεν αδυνατίζει ένα καθαρό μπλε, κόκκινο ή κίτρινο. «Παντού» = όπως στη v0.48.</span></div>
+          <div><label for="setLayout">Διάταξη λαμπών στην ταινία</label>
+            <select id="setLayout" name="strip_layout" disabled><option value="tv">Όπως τις βλέπει η TV (v0.30)</option><option value="inset">Μέσα από τις άκρες (όπως ως τη v0.29)</option></select>
+            <span class="hint" id="hintLayout">Όπως τις βλέπει η TV: οι κάτω λάμπες (Λ2–Λ4 με 5 λάμπες, όλες με 3) απλώνονται από άκρη σε άκρη της ταινίας, και στα ακριανά LED μπαίνει λίγο «χρώμα άκρης» (πλευρά της TV). Μέσα από τις άκρες: ακριβώς η v0.29 (θέση ακριανών, λάμπες στις άκρες, γωνίες).</span></div>
+          <div id="fieldBlackRgb"><label for="setBlackR">Χρώμα στο μαύρο: R / G / B (0–255)</label>
+            <span class="black-rgb wb-row"><input id="setBlackR" name="black_r" type="number" min="0" max="255" step="1" inputmode="numeric" aria-label="R" disabled><input id="setBlackG" name="black_g" type="number" min="0" max="255" step="1" inputmode="numeric" aria-label="G" disabled><input id="setBlackB" name="black_b" type="number" min="0" max="255" step="1" inputmode="numeric" aria-label="B" disabled></span>
+            <span class="hint">Τιμές λάμπας, πριν από τις διορθώσεις. Ταίριαξε με το μάτι το κάτω με το πάνω.</span></div>
+          <div class="wb-field"><label>Ισορροπία λευκού (R / G / B)</label>
+            <span class="wb-row"><input id="setWbR" name="wb_r" type="number" min="0.1" max="1" step="0.01" inputmode="decimal" disabled aria-label="R"><input id="setWbG" name="wb_g" type="number" min="0.1" max="1" step="0.01" inputmode="decimal" disabled aria-label="G"><input id="setWbB" name="wb_b" type="number" min="0.1" max="1" step="0.01" inputmode="decimal" disabled aria-label="B"></span>
+            <span class="hint">Πόσο από κάθε χρώμα (0.1–1). Η ταινία βγάζει «κρύο» λευκό (μπλε) δίπλα στα LED της TV· για πιο ζεστό λευκό, κατέβασε το B (π.χ. 0.75) και λίγο το G (π.χ. 0.9). 1 / 1 / 1 = όπως πριν.</span></div>
         </div>
         <div class="summary" id="stripFormSummary">—</div>
         <div class="actions">
@@ -757,7 +793,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
   const drawerDetails = $('virtualLampsDetail');
   const drawerToggle = $('virtualLampsButton');
   let drawerOpen = false;
-  const statusNames = {live:'Ζωντανό',demo:'Demo',inactive:'Ανενεργό',waiting:'Αναμονή',stale:'Stale',disabled:'Απενεργοποιημένο',not_configured:'Χωρίς credentials',unavailable:'Χωρίς σύνδεση',off:'Κλειστό (επιλογή)'};
+  const statusNames = {live:'Ζωντανό',demo:'Demo',inactive:'Ανενεργό',rest:'Απλές εντολές',waiting:'Αναμονή',stale:'Stale',disabled:'Απενεργοποιημένο',not_configured:'Χωρίς credentials',unavailable:'Χωρίς σύνδεση',off:'Κλειστό (επιλογή)'};
   // v10: two independent choices instead of four combined modes.
   //   view.sides : 'zones' (JointSpace zones as received, 3/8/3)
   //                'leds'  (estimated TV LED positions, 9/28/9)
@@ -771,7 +807,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
   };
   const bottomNotes = {
     lamps:'Κάτω: οι Hue λάμπες όπως τις στέλνει η TV, χωρίς παρεμβολή.',
-    strip:'Κάτω: η ταινία LED ακριβώς όπως τη στέλνει το bridge στο WLED (με τη μετάβαση χρωμάτων, τις γωνίες και το όριο ρεύματος, χωρίς βαθμονόμηση χρώματος).',
+    strip:'Κάτω: η ταινία LED όπως πάει στο WLED, με όλες τις διορθώσεις (εσωτερικά, απόχρωση, βαθμονόμηση, γωνίες, όριο ρεύματος): οι τιμές για τα δικά μας LED, γι’ αυτό στην οθόνη δεν μοιάζουν με τις πλευρές.',
+    internal:'Κάτω: οι λάμπες όπως τα εσωτερικά της TV (μετά τα «Χρώματα όπως τα εσωτερικά» και τη διόρθωση απόχρωσης), στην ίδια κλίμακα με τις πλευρές: εδώ συγκρίνεις κάτω με πλευρές.',
     zones:'Κάτω: οι ζώνες της ταινίας, μία θέση ανά ζώνη, όπως οι πλευρές δείχνουν 3/8/3. Τις ορίζουν η «Μετάβαση χρωμάτων» και οι «Γωνίες» (καρτέλα Bridge): γωνιακή ζώνη όταν η γωνία αναμειγνύεται με την πλευρά, ενδιάμεση ζώνη με «Ζώνες + ενδιάμεσες». Μόνο προβολή, δεν στέλνεται.',
     leds:'Κάτω: 28 θέσεις, όσες και η πάνω πλευρά της TV, για να συγκρίνεις με τα ίδια μάτια. Οι λάμπες μπαίνουν στις θέσεις της ρύθμισης «Θέση ακριανών λαμπών», με παρεμβολή ανάμεσα, χωρίς όριο ρεύματος. Μόνο προβολή, δεν στέλνεται.'
   };
@@ -781,7 +818,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
   try{
     const saved=JSON.parse(localStorage.getItem('ambi.view')||'{}');
     if(['zones','leds'].includes(saved.sides))view.sides=saved.sides;
-    if(['lamps','zones','leds','strip'].includes(saved.bottom))view.bottom=saved.bottom;
+    if(['lamps','zones','leds','strip','internal'].includes(saved.bottom))view.bottom=saved.bottom;
     else if(saved.bottom==='diy'||saved.bottom==='compare')view.bottom='strip';
     if(typeof saved.fill==='boolean')view.fill=saved.fill;
     if(typeof saved.glow==='boolean')view.glow=saved.glow;
@@ -908,10 +945,14 @@ button:disabled{opacity:.45;cursor:not-allowed}
     const errorNames={authentication_failed:'Απόρριψη credentials (401)',forbidden:'Απαγορεύεται (403)',network_unavailable:'TV μη προσβάσιμη',network_timeout:'Η TV δεν απάντησε εγκαίρως (timeout)',invalid_response:'Μη έγκυρα δεδομένα TV',invalid_address:'Μη έγκυρη IP τηλεόρασης',request_failed:'Αποτυχία ανάγνωσης TV',low_memory:'Σε αναμονή: λίγη μνήμη στο ESP (προστασία)'};
     const oldSession=connected&&prefix==='hue'&&s.old_session&&!online;
     $(prefix+'Status').textContent = !connected ? 'Αποσύνδεση' : oldSession ? 'Παλιά σύνδεση' : (errorNames[s.error]||statusNames[s.status]||s.status);
-    $(prefix+'Fps').textContent = online ? (Number(s.fps)||0).toFixed(1) : '—';
-    $(prefix+'Freshness').textContent = online ? 'Ροή δειγμάτων' : 'Κενό σήματος';
+    // v0.74: the TV's lamp commands (no stream): the strip plays - shown with an orange dot and the real rate
+    const rest=connected&&s.status==='rest';
+    $(prefix+'Dot').classList.toggle('rest',rest);
+    $(prefix+'Fps').textContent = (online||rest) ? (Number(s.fps)||0).toFixed(1) : '—';
+    $(prefix+'Freshness').textContent = online ? 'Ροή δειγμάτων' : rest ? 'Χωρίς ροή: επανεκκίνηση TV για ροή' : 'Κενό σήματος';
     $(prefix+'ChipDot').classList.toggle('live',online);
-    $(prefix+'ChipRate').textContent = online ? `${(Number(s.fps)||0).toFixed(prefix==='hue'?0:1)}/s` : oldSession ? 'παλιά σύνδεση' : (connected?'εκτός':'—');
+    $(prefix+'ChipDot').classList.toggle('rest',rest);
+    $(prefix+'ChipRate').textContent = (online||rest) ? `${(Number(s.fps)||0).toFixed(prefix==='hue'?0:1)}/s` : oldSession ? 'παλιά σύνδεση' : (connected?'εκτός':'—');
     $(prefix+'ChipDot').classList.toggle('warn',Boolean(oldSession));
     if(prefix==='hue'){
       const lock=connected&&s.tv_dtls_lock&&!online?s.tv_dtls_lock:null;
@@ -975,13 +1016,14 @@ button:disabled{opacity:.45;cursor:not-allowed}
     const n=bottom.length||3;
     createDrawerCards(n);
     const hue=s?.sources?.hue||{};
-    const signalOk=connected && (hue.status==='live'||hue.status==='demo');
+    const signalOk=connected && (hue.status==='live'||hue.status==='demo'||hue.status==='rest');  // v0.74: rest too
     const lampsLive=bottom.filter(l=>signalOk && isColor(l?.rgb)).length;
     $('lampButtonCount').textContent=`${lampsLive}/${n}`;
     $('virtualLampsTitle').textContent=`Οι ${n} εικονικές Hue λάμπες`;
     $('drawerHueStatus').textContent=connected ? (statusNames[hue.status]||hue.status||'Αναμονή') : 'Αποσυνδεδεμένο';
     $('drawerHueFps').textContent=signalOk ? `${(Number(hue.fps)||0).toFixed(1)} fps` : '— fps';
-    $('drawerHueDot').classList.toggle('live',signalOk);
+    $('drawerHueDot').classList.toggle('live',signalOk&&hue.status!=='rest');
+    $('drawerHueDot').classList.toggle('rest',connected&&hue.status==='rest');
     for(let i=0;i<n;i++){
       const l=bottom[i]||{};
       const card=drawerDetails.children[i];
@@ -1120,7 +1162,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
       return;
     }
     const s=state;
-    const hueLive=['live','demo'].includes(s.sources?.hue?.status);
+    const hueLive=['live','demo','rest'].includes(s.sources?.hue?.status);  // v0.74: lamp commands draw the map too
     const jsLive=['live','demo'].includes(s.sources?.jointspace?.status);
     const nativeLeft=jsLive?(s.sides?.left||[]).map(s.demo?Color.linear:Color.jointspaceSide):[];
     const nativeRight=jsLive?(s.sides?.right||[]).map(s.demo?Color.linear:Color.jointspaceSide):[];
@@ -1162,7 +1204,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
     const nb=nLampsCfg===5&&tvLayout?3:nLampsCfg;
     const nZones=bottom.length?zoneAnchors.length:(blend==='zones_mid'?2*nb-1:nb)+(tvLayout?(edgeSrc!=='none'&&edgeLeds>0&&edgeShare0>0?2:0):(cornerMode==='side'&&inset>0&&!endLamps?2:0));
     $('bottomZonesLabel').textContent=String(nZones);
-    const displayedBottom=lampsMode?(bottom.length&&bottom.every(isColor)?bottom:[]):view.bottom==='leds'?bottom28:view.bottom==='zones'?zoneAnchors.map(a=>a[1].slice()):(bottomLive?strip:[]);
+    const internalB=(s.bottom||[]).map(b=>b&&isColor(b.internal)?Color.jointspaceSide(b.internal):null);
+    const displayedBottom=view.bottom==='internal'?(hueLive&&internalB.length&&internalB.every(isColor)?internalB:[]):lampsMode?(bottom.length&&bottom.every(isColor)?bottom:[]):view.bottom==='leds'?bottom28:view.bottom==='zones'?zoneAnchors.map(a=>a[1].slice()):(bottomLive?strip:[]);
     const nLamps=(s.bottom||[]).length||3;
     $('stripLabel').textContent=strip.length?String(strip.length):'—';
     const blendName={smooth:'ομαλή',zones:'ζώνες',zones_mid:'ζώνες + ενδιάμεσες'}[blend]||blend;
@@ -1178,7 +1221,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
     Array.from(edges.bottom.children).forEach((el,i)=>el.classList.toggle('peak',peakSet.has(i)));
     drawScreenFill(top,left,right,displayedBottom);
     drawWallGlow();
-    $('frameMark').textContent = hueLive ? `HUESTREAM ${s.sources.hue.version||'v1'}` : 'HUE INACTIVE';
+    $('frameMark').textContent = s.sources?.hue?.status==='rest' ? 'HUE LAMP COMMANDS' : hueLive ? `HUESTREAM ${s.sources.hue.version||'v1'}` : 'HUE INACTIVE';
     renderOutput(out);
   }
   // v0.12: right-hand "Έξοδος ταινίας" panel, straight from state.output.
@@ -1414,9 +1457,21 @@ button:disabled{opacity:.45;cursor:not-allowed}
   });
   loadLogin();
 
+  const matchEma={};
+  function showMatch(m){
+    if(!m){$('matchNote').textContent='';return;}
+    for(const k of ['left','right']){const v=m[k];if(!v)continue;const e=matchEma[k];
+      matchEma[k]=e?{d:e.d*0.95+v.d*0.05,l:e.l*0.95+v.lvl*0.05}:{d:v.d,l:v.lvl};}
+    const t=k=>matchEma[k]?matchEma[k].d.toFixed(3)+' / '+Math.round(matchEma[k].l*100)+' %':'–';
+    $('matchNote').textContent='Κάτω ↔ πλαϊνά (απόσταση χρώματος / φωτεινότητα): αριστερά '+t('left')+' · δεξιά '+t('right');
+  }
+  let jsPeak=23;  // v0.70: the sides on their real scale (the highest value lately, at least 23), not a fixed 23
   function render(s){
     if(!s || s.schema!=='ambilight-monitor/1')return;
     state=s; connected=true; lastEventAt=Date.now();
+    showMatch(s.match);
+    if(s.sides){const all=[...(s.sides.left||[]),...(s.sides.top||[]),...(s.sides.right||[])].flat().filter(Number.isFinite);
+      if(all.length){jsPeak=Math.max(23,Math.max(...all),jsPeak*0.998);Color.setJointspace(stripServerModes&&stripServerModes.corner_js_curve,jsPeak);}}
     $('copyButton').disabled=false;
     $('connection').classList.replace('offline','online');
     $('connectionText').textContent='Συνδεδεμένο';
@@ -1551,8 +1606,9 @@ button:disabled{opacity:.45;cursor:not-allowed}
     blend_mode:'setBlend',corner_mode:'setCorner',blend_softness:'setSoftness',
     peak_drift_leds:'setDrift',peak_drift_period_s:'setDriftPeriod',peak_drift_shape:'setDriftShape',peak_points:'setPeakPoints',
     end_lamps:'setEndLamps',strip_layout:'setLayout',edge_source:'setEdgeSource',edge_leds:'setEdgeLeds',edge_strength:'setEdgeStrength',
+    black_mode:'setBlackMode',black_r:'setBlackR',black_g:'setBlackG',black_b:'setBlackB',hue_internal:'setHueInt',rgbw:'setRgbw',w_r:'setWR',w_g:'setWG',w_b:'setWB',dither:'setDither',internal_gain:'setGain',hue_fix:'setHueFix',dark_white:'setDarkWhite',black_led_r:'setBlackLR',black_led_g:'setBlackLG',black_led_b:'setBlackLB',
     loss_hold_ms:'setLossHold',loss_fade_ms:'setLossFade',loss_black_s:'setLossBlack'};
-  const stripStringFields=new Set(['blend_mode','corner_mode','peak_drift_shape','strip_layout','edge_source']);
+  const stripStringFields=new Set(['blend_mode','corner_mode','peak_drift_shape','strip_layout','edge_source','black_mode']);
   // v0.24: end_lamps is a bool (select "true"/"false"), peak_drift_leds a number or "auto"
   const sameVal=(a,b)=>String(a)===String(b)||(a!==''&&b!==''&&Number(a)===Number(b));
   let stripServer=null,stripDefaults=null,stripCanEdit=false;
@@ -1561,12 +1617,12 @@ button:disabled{opacity:.45;cursor:not-allowed}
     const out={};
     for(const [k,id] of Object.entries(stripFields)){
       if(stripStringFields.has(k)){if($(id).value)out[k]=$(id).value;continue;}
-      if(k==='end_lamps'||k==='wb_keep_pure'){if($(id).value)out[k]=$(id).value==='true';continue;}
+      if(k==='end_lamps'||k==='wb_keep_pure'||k==='hue_internal'||k==='rgbw'||k==='dither'||k==='dark_white'||k==='hue_fix'){if($(id).value)out[k]=$(id).value==='true';continue;}
       const raw=$(id).value.trim().replace(',','.');
       if(raw==='')continue;
       if(k==='peak_drift_leds'&&raw.toLowerCase()==='auto'){out[k]='auto';continue;}
       const n=Number(raw);
-      if(Number.isFinite(n))out[k]=k==='led_count'||k==='peak_points'||k==='edge_leds'?Math.round(n):n;
+      if(Number.isFinite(n))out[k]=k==='led_count'||k==='peak_points'||k==='edge_leds'||k==='black_r'||k==='black_g'||k==='black_b'?Math.round(n):n;
     }
     return out;
   }
@@ -1758,30 +1814,45 @@ button:disabled{opacity:.45;cursor:not-allowed}
     setInterval(tick,500);tick();
   }
   // ---- v0.23 (NEXT 6): per-LED log + the limiter's compromise episodes ----
+  // v0.56 (LED usage, the wear answer of 2026-11-24): equivalent full-on hours per LED and channel; the bar
+  // shows each LED deviation from the strip mean on a FIXED scale, only from eq_min_hours on; never a wear figure
   {
-    let logData=null,logScope='since_reset';
+    let logData=null,logScope='since_install',ledSel=null;
     const fmtDur=s=>{s=Number(s)||0;if(s<60)return `${Math.round(s)} s`;if(s<3600)return `${Math.round(s/60)} λεπ.`;const h=Math.floor(s/3600),m=Math.round((s-h*3600)/60);return `${h} ώρ.${m?` ${m} λεπ.`:''}`;};
-    const stops=[[0x24,0x45,0x6e],[0x3f,0x9f,0xb0],[0xe7,0xb0,0x5c],[0xe8,0x60,0x4f]];
-    const heat=v=>{v=clamp(v,0,1)*(stops.length-1);const i=Math.min(stops.length-2,Math.floor(v)),f=v-i;return `rgb(${stops[i].map((c,k)=>Math.round(c+(stops[i+1][k]-c)*f)).join(',')})`;};
+    const useCol=['#3f9f86','#d8c25a','#e8924f','#e8604f'];
+    const UT={cls:['Ομοιόμορφη χρήση','Λίγο ανομοιόμορφη χρήση','Αυξημένη ανομοιομορφία','Μεγάλη ανομοιομορφία'],ch:['κόκκινο','πράσινο','μπλε'],
+      eqh:'ισοδ. ώρες',perCh:'ισοδ. ώρες ανά χρώμα',fromMean:'από τη μέση',stream:'Ροή από',use:'Χρήση από',avg:'κατά μέσο όρο',perLed:'ανά χρώμα κάθε LED',
+      far:'το πιο απομακρυσμένο LED:',few:'Λίγα δεδομένα ακόμα για σύγκριση: η μπάρα χρωματίζεται από',limit:'Στο όριο ρεύματος',maxF:'το πιο φωτεινό καρέ ζήτησε',
+      tap:'Πάτα ένα LED στη μπάρα για τα τρία χρώματά του.',peak:'κορυφή',old:'Παλιά μέτρηση (έως v0.55):',oldU:'mAh ανά LED κατά μέσο όρο',noFrame:'Δεν έχει έρθει ακόμα καρέ',from:'από'};
+    const useCls=a=>a<=10?0:a<=20?1:a<=35?2:3;
+    const fh=h=>h<10?h.toFixed(2):h.toFixed(1);
+    const pct=v=>(v>=0?'+':'')+v.toFixed(1)+' %';
     const ledList=a=>(a||[]).map(i=>i+1).join(' / ')||'—';
     function renderLog(){
       const d=logData;
       if(!d||!d.available){$('logTotals').textContent=d?'Δεν είναι διαθέσιμο σε αυτό το bridge.':'Αναμονή δεδομένων…';return;}
-      const tot=d[logScope]||{},mah=tot.mah||[],n=mah.length,mx=Math.max(1e-9,...mah);
-      const order=mah.map((v,i)=>[v,i]).sort((a,b)=>b[0]-a[0]).slice(0,5).filter(x=>x[0]>0).map(x=>x[1]);
+      if(logScope==='since_install'&&!d.installed)logScope='all_time';
+      document.querySelectorAll('[data-logscope]').forEach(x=>{const on=x.dataset.logscope===logScope;x.classList.toggle('selected',on);x.setAttribute('aria-pressed',String(on));});
+      const tot=d[logScope]||{},h=tot.eq_h||[],n=Math.floor(h.length/3),L=[];
+      for(let i=0;i<n;i++)L.push([h[3*i],h[3*i+1],h[3*i+2]]);
+      const S=L.map(x=>x[0]+x[1]+x[2]),mu=n?S.reduce((a,v)=>a+v,0)/n:0,muCh=mu/3,minH=d.eq_min_hours||10,enough=muCh>=minH;
+      const D=S.map(v=>mu>0?100*(v-mu)/mu:0),maxAbs=D.reduce((a,v)=>Math.max(a,Math.abs(v)),0);
       const bar=$('wearBar');
-      if(bar.children.length!==n){bar.textContent='';for(let i=0;i<n;i++)bar.append(document.createElement('i'));}
+      if(bar.children.length!==n){bar.textContent='';for(let i=0;i<n;i++){const el=document.createElement('i');el.addEventListener('click',()=>{ledSel=ledSel===i?null:i;renderLog();});bar.append(el);}}
       [...bar.children].forEach((el,i)=>{
-        el.style.background=mah[i]>0?heat(mah[i]/mx):'';
-        el.classList.toggle('top',order.includes(i));
-        el.title=`LED ${i+1}: ${(mah[i]||0).toFixed(3)} mAh · ≥95 %: ${fmtDur(tot.s_hot?.[i])} · κορυφή: ${fmtDur(tot.s_peak?.[i])} · μέση στάθμη ${Math.round(100*(tot.avg_level?.[i]||0))} %`;
+        el.style.background=enough?useCol[useCls(Math.abs(D[i]))]:'';
+        el.classList.toggle('top',i===ledSel);
+        el.title='LED '+(i+1)+': '+fh(S[i]/3)+' '+UT.perCh+' ('+L[i].map((v,c)=>UT.ch[c]+' '+fh(v)).join(' · ')+')'+(enough?' · '+pct(D[i])+' '+UT.fromMean:'');
       });
-      $('wearLast').textContent=n?`LED ${n}`:'—';
-      const share=tot.stream_s>0?Math.round(100*tot.over_s/tot.stream_s):0;
-      $('logTotals').innerHTML=!tot.frames?`Δεν έχει έρθει ακόμα καρέ${tot.since?` από ${tot.since}`:''}.`:
-        `Από <b>${tot.since||'—'}</b>: ροή <b>${fmtDur(tot.stream_s)}</b>, πάνω από το όριο <b>${fmtDur(tot.over_s)}</b> (${share} %, ${tot.frames_limited} καρέ). `+
-        `Το πιο φωτεινό καρέ ζήτησε <b>${Math.round(tot.max_wanted_ma)} mA</b>.`;
-      $('logTop').innerHTML=order.length?'Πιο φορτωμένα: '+order.map(i=>`<span>LED <b>${i+1}</b> · ${mah[i].toFixed(3)} mAh · κορυφή ${fmtDur(tot.s_peak?.[i])}</span>`).join(''):'';
+      $('wearLast').textContent=n?'LED '+n:'—';
+      $('logTotals').innerHTML=!tot.frames?UT.noFrame+(tot.since?' '+UT.from+' '+tot.since:'')+'.':
+        UT.stream+' <b>'+(tot.since||'—')+'</b>: <b>'+fmtDur(tot.stream_s)+'</b> · '+UT.use+' <b>'+(tot.eq_since||'—')+'</b>: '+UT.avg+' <b>'+fh(muCh)+' '+UT.eqh+'</b> '+UT.perLed+' · '+
+        (enough?'<b>'+UT.cls[useCls(maxAbs)]+'</b> ('+UT.far+' '+maxAbs.toFixed(1)+' % '+UT.fromMean+') · ':UT.few+' '+minH+' '+UT.eqh+' · ')+
+        UT.limit+' <b>'+fmtDur(tot.over_s)+'</b> · '+UT.maxF+' <b>'+Math.round(tot.max_wanted_ma)+' mA</b>.';
+      {const i=ledSel!=null&&ledSel<n?ledSel:null,chMu=[0,1,2].map(c=>n?L.reduce((a,x)=>a+x[c],0)/n:0);
+        const ch=c=>UT.ch[c]+' <b>'+fh(L[i][c])+'</b>'+(enough&&chMu[c]>0?' ('+pct(100*(L[i][c]-chMu[c])/chMu[c])+')':'');
+        $('logTop').innerHTML=(i!=null?'<span>LED <b>'+(i+1)+'</b> · '+UT.eqh+': '+[0,1,2].map(ch).join(' · ')+' · '+UT.peak+' '+fmtDur(tot.s_peak&&tot.s_peak[i])+'</span>':'<span>'+UT.tap+'</span>')+
+          (tot.mah_mean>0?'<span>'+UT.old+' '+tot.mah_mean.toFixed(1)+' '+UT.oldU+'</span>':'');}
       const eps=d.episodes||[];
       $('logEpCount').textContent=String(eps.length);
       $('logEpList').innerHTML=eps.length?eps.map(e=>{
@@ -1795,8 +1866,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
       $('logReset').disabled=!d.can_edit||logScope!=='since_reset';
       // v0.41 (queue item 5): wear counts from the moment the strip was mounted
       $('logInstall').disabled=!d.can_edit;
-      $('logInstallNote').textContent=d.installed?`Τοποθέτηση ταινίας: ${d.since_install&&d.since_install.since||'—'}. Η καταπόνηση (ρύθμιση «wear_strength») μετρά μόνο από τότε.`
-        :'Δεν έχει δηλωθεί πότε μπήκε η ταινία: η καταπόνηση δεν επηρεάζει τίποτα (ακόμα κι αν το «wear_strength» είναι πάνω από 0). Πάτα «Η ταινία τοποθετήθηκε» όταν τη βάλεις στη θέση της.';
+      $('logInstallNote').textContent=d.installed?'Τοποθέτηση ταινίας: '+(d.since_install&&d.since_install.since||'—')+'. Τα «από την τοποθέτηση» μετρούν από τότε.'
+        :'Δεν έχει δηλωθεί πότε μπήκε η ταινία. Πάτα «Η ταινία τοποθετήθηκε» όταν τη βάλεις στη θέση της, για να μετράει η χρήση από τότε.';
       $('logNote').textContent=d.can_edit?'':'Μηδενισμός μόνο από τον browser του ίδιου Linux ή μετά από «Σύνδεση».';
     }
     async function loadLog(){
@@ -1818,7 +1889,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
       renderLog();
     });
     $('logInstall').addEventListener('click',async()=>{
-      if(!confirm('Η ταινία τοποθετήθηκε (ή αλλάχτηκε) τώρα; Τα σύνολα «από την τοποθέτηση» ξεκινούν από το μηδέν και η καταπόνηση μετρά μόνο από εδώ και πέρα. Τα «από πάντα» μένουν.'))return;
+      if(!confirm('Η ταινία τοποθετήθηκε (ή αλλάχτηκε) τώρα; Τα σύνολα «από την τοποθέτηση» ξεκινούν από το μηδέν. Τα «από πάντα» μένουν.'))return;
       $('logInstall').disabled=true;
       try{const r=await fetch('/api/strip_stats/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
         const j=await r.json();if(!r.ok){$('logNote').textContent='Δεν έγινε: '+(j.error==='local_browser_required'?'μόνο από τον browser αυτού του Linux ή μετά από «Σύνδεση»':(j.error||('http '+r.status)));}else{logData=j;}}

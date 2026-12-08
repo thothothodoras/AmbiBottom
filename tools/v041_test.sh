@@ -39,8 +39,8 @@ G=$(curl -s -XPOST $H/api/$U/groups -d '{"lights":["1","2","3"],"type":"Entertai
 curl -s -XPUT $H/api/$U/groups/$G -d '{"stream":{"active":true}}' > /dev/null
 SENDER_HOST=127.0.0.1 SENDER_LAMPS=3 "$T/sender" "$U" "$K" $SPORT 5 > "$D/sender.log" 2>&1
 END=$(date +%s.%N)
-check "stream counted: since_reset ~5 s, 43 LEDs, mAh > 0" "[ \"\$(ss | js 'round(d[\"since_reset\"][\"stream_s\"])>=4,len(d[\"all_time\"][\"mah\"]),sum(d[\"all_time\"][\"mah\"])>0')\" = 'True 43 True' ]"
-check "not marked: since_install empty, wear empty" "[ \"\$(ss | js 'd[\"since_install\"][\"frames\"],len(d[\"wear\"])')\" = '0 0' ]"
+check "stream counted: since_reset ~5 s, 43 LEDs (v0.56: eq_h r/g/b each), usage > 0, old mAh as a mean" "[ \"\$(ss | js 'round(d[\"since_reset\"][\"stream_s\"])>=4,len(d[\"all_time\"][\"eq_h\"])//3,sum(d[\"all_time\"][\"eq_h\"])>0,d[\"all_time\"][\"mah_mean\"]>0')\" = 'True 43 True True' ]"
+check "not marked: since_install empty (v0.56: no wear on the page)" "[ \"\$(ss | js 'd[\"since_install\"][\"frames\"],\"wear\" in d')\" = '0 False' ]"
 check "a day is counted (the simulator has a clock)" "[ \"\$(ss | js 'len(d[\"days\"]),d[\"days\"][0][\"stream_s\"]>=4')\" = '1 True' ]"
 # v0.43: the TV streamed -> the demo switched itself off and does not come back (was: back after ~2 s)
 sleep 5
@@ -50,7 +50,7 @@ curl -s -XPOST -d '{}' $H/ambi/api/strip_stats/install > /dev/null
 check "marked as mounted: installed, since set" "[ \"\$(ss | js 'd[\"installed\"],bool(d[\"since_install\"][\"since\"])')\" = 'True True' ]"
 curl -s -XPUT $H/api/$U/groups/$G -d '{"stream":{"active":true}}' > /dev/null
 SENDER_HOST=127.0.0.1 SENDER_LAMPS=3 "$T/sender" "$U" "$K" $SPORT 3 > "$D/sender2.log" 2>&1
-check "after marking: since_install counts the new stream, wear has 43 values" "[ \"\$(ss | js 'd[\"since_install\"][\"stream_s\"]>=2,d[\"since_install\"][\"stream_s\"]<d[\"all_time\"][\"stream_s\"],len(d[\"wear\"])')\" = 'True True 43' ]"
+check "after marking: since_install counts the new stream, its usage starts then" "[ \"\$(ss | js 'd[\"since_install\"][\"stream_s\"]>=2,d[\"since_install\"][\"stream_s\"]<d[\"all_time\"][\"stream_s\"],len(d[\"since_install\"][\"eq_h\"])//3,d[\"since_install\"][\"eq_since\"]!=\"\"')\" = 'True True 43 True' ]"
 curl -s -XPOST -d '{}' $H/ambi/api/strip_stats/reset > /dev/null
 check "reset: since_reset 0, all_time and since_install kept" "[ \"\$(ss | js 'd[\"since_reset\"][\"frames\"],d[\"all_time\"][\"frames\"]>0,d[\"since_install\"][\"frames\"]>0')\" = '0 True True' ]"
 check "saved to the platform file (reset / install save at once)" "[ -s '$D/state/ambi_stats.json' ]"

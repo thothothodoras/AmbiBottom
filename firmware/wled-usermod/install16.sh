@@ -12,22 +12,22 @@ O="$WLED/platformio_override.ini"
 [ -f "$O" ] && ! grep -q 'written by install16.sh' "$O" && { echo "$O exists and is not ours: not overwritten"; exit 1; }
 sed "s|@REPO@|$REPO|g" "$REPO/firmware/wled-usermod/platformio_override.wled16.ini" > "$O"
 echo "wrote $O (env atoms3_ambibottom)"
-# v0.46: "Ambi" button in WLED's top bar, after "Peek" (idempotent; marker: id="buttonAmbi")
+# v0.46: "Ambi" button in WLED's top bar; v0.52: LAST, after "PC Mode" (user). Idempotent: an older
+# button (v0.46-v0.51: after "Peek") is taken out and put back after PC Mode. Marker: id="buttonAmbi".
 I="$WLED/wled00/data/index.htm"
 python3 - "$I" <<'EOF'
-import sys
+import re, sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
-if 'id="buttonAmbi"' in s:
-    print("index.htm: Ambi button already there"); sys.exit(0)
-anchor = '<button id="buttonSr" onclick="toggleLiveview()"><i class="icons">&#xe410;</i><p class="tab-label">Peek</p></button>'
-if s.count(anchor) != 1:
-    sys.exit("index.htm: WLED's top bar changed (no Peek button found) - Ambi button NOT added; update install16.sh")
 btn = ('<button id="buttonAmbi" onclick="window.location.href=getURL(\'/ambi\');" title="AmbiBottom page">'
        '<i class="icons"><svg width="24" height="24" viewBox="0 0 24 20" fill="none" stroke="currentColor" stroke-width="2" '
        'stroke-linecap="round" aria-hidden="true" style="vertical-align:middle"><rect x="4" y="3" width="16" height="11" rx="1.5"/>'
        '<path d="M9 18h6M1 6v5M23 6v5" opacity=".7"/></svg></i><p class="tab-label">Ambi</p></button>')
+s, n = re.subn(r'\n\t*<button id="buttonAmbi".*?</button>', '', s, flags=re.S)  # an older one, wherever it is
+anchor = '<button id="buttonPcm" onclick="togglePcMode(true)"><i class="icons">&#xe23d;</i><p class="tab-label">PC Mode</p></button>'
+if s.count(anchor) != 1:
+    sys.exit("index.htm: WLED's top bar changed (no PC Mode button found) - Ambi button NOT added; update install16.sh")
 open(p, "w", encoding="utf-8").write(s.replace(anchor, anchor + "\n\t\t\t" + btn, 1))
-print("index.htm: Ambi button added (WLED rebuilds its UI on the next pio run)")
+print("index.htm: Ambi button " + ("moved" if n else "added") + " after PC Mode (WLED rebuilds its UI on the next pio run)")
 EOF
 

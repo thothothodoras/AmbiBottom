@@ -29,16 +29,16 @@ import re, sys
 p = open(sys.argv[1], encoding="utf-8").read()
 a = p.index('class="bridge-cols"'); b = p.index('class="bridge-main"')
 side = p[a:b]
-sys.exit(0 if 'id="servicePanel"' in side and len(re.findall('data-goto=', side)) == 7 and 'class="bridge-grid"' not in p else 1)
+sys.exit(0 if 'id="servicePanel"' in side and len(re.findall('data-goto=', side)) == 10 and 'class="bridge-grid"' not in p else 1)
 EOF
 }
 echo "$P" > "$D/page.html"
-check "page: settings = side column (bridge + index of 7 cards, v0.49: + camera) + one main column" "layout_ok $D/page.html"
+check "page: settings = side column (bridge + v0.75: grouped index of 10 cards) + one main column" "layout_ok $D/page.html"
 check "page: brightness slider visible (not inside the folded details)" "echo \"\$P\" | python3 -c \"import sys;p=sys.stdin.read();i=p.index('id=\\\"espTvBri\\\"');sys.exit(0 if p.index('id=\\\"espMore\\\"')>i else 1)\""
 check "v0.48: no remote card / no remote API any more" "! echo \"\$P\" | grep -q 'id=\"tvRemote\"' && [ \$(curl -s -o /dev/null -w '%{http_code}' $H/ambi/api/tv/key) = 404 ]"
 check "the ESP page files are up to date" "python3 $T/make_esp_page.py --check > /dev/null"
 W=$(mktemp -d); mkdir -p "$W/wled00/data"; printf 'REGISTER_USERMOD\n' > "$W/wled00/fcn_declare.h"
-printf '<button id="buttonSr" onclick="toggleLiveview()"><i class="icons">&#xe410;</i><p class="tab-label">Peek</p></button>\n' > "$W/wled00/data/index.htm"
+printf '<button id="buttonSr" onclick="toggleLiveview()"><i class="icons">&#xe410;</i><p class="tab-label">Peek</p></button>\n<button id="buttonPcm" onclick="togglePcMode(true)"><i class="icons">&#xe23d;</i><p class="tab-label">PC Mode</p></button>\n' > "$W/wled00/data/index.htm"
 "$R/firmware/wled-usermod/install16.sh" "$W" > /dev/null; "$R/firmware/wled-usermod/install16.sh" "$W" > /dev/null
 check "install16.sh: Ambi button added to WLED's top bar once (run twice)" "[ \$(grep -c 'id=\"buttonAmbi\"' $W/wled00/data/index.htm) = 1 ]"
 printf '<div>new top bar</div>\n' > "$W/wled00/data/index.htm"

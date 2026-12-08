@@ -70,9 +70,28 @@ void sanitize(Settings& s) {
     s.corner_js_full_scale = clampd(finite_or(s.corner_js_full_scale, d.corner_js_full_scale), 1.0, 255.0);
     // v0.32
     s.brightness = clampd(finite_or(s.brightness, d.brightness), 0.0, 1.0);
-    s.wb_r = clampd(finite_or(s.wb_r, d.wb_r), 0.2, 1.0);  // v0.48: white balance
-    s.wb_g = clampd(finite_or(s.wb_g, d.wb_g), 0.2, 1.0);
-    s.wb_b = clampd(finite_or(s.wb_b, d.wb_b), 0.2, 1.0);
+    s.wb_r = clampd(finite_or(s.wb_r, d.wb_r), 0.1, 1.0);  // v0.48: white balance; v0.51: floor 0.1 (was 0.2)
+    s.wb_g = clampd(finite_or(s.wb_g, d.wb_g), 0.1, 1.0);
+    s.wb_b = clampd(finite_or(s.wb_b, d.wb_b), 0.1, 1.0);
+    s.trim_warm = clampd(finite_or(s.trim_warm, d.trim_warm), -2.0, 2.0);  // v0.55
+    s.trim_green = clampd(finite_or(s.trim_green, d.trim_green), -2.0, 2.0);
+    s.saturation = clampd(finite_or(s.saturation, d.saturation), 0.0, 2.0);
+    if (s.black_mode != color_pipeline::kBlackTv && s.black_mode != color_pipeline::kBlackOff &&
+        s.black_mode != color_pipeline::kBlackColour && s.black_mode != color_pipeline::kBlackAuto &&
+        s.black_mode != color_pipeline::kBlackLed)
+        s.black_mode = d.black_mode;
+    s.black_r = std::max(0, std::min(255, s.black_r));  // v0.62
+    s.black_led_r = clampd(finite_or(s.black_led_r, d.black_led_r), 0.0, 16.0);  // v0.66
+    s.internal_gain = clampd(finite_or(s.internal_gain, d.internal_gain), 1.0, 8.0);  // v0.67
+    s.black_led_g = clampd(finite_or(s.black_led_g, d.black_led_g), 0.0, 16.0);
+    s.black_led_b = clampd(finite_or(s.black_led_b, d.black_led_b), 0.0, 16.0);
+    s.w_r = clampd(finite_or(s.w_r, d.w_r), 0.05, 1.0);  // v0.65
+    s.w_g = clampd(finite_or(s.w_g, d.w_g), 0.05, 1.0);
+    s.w_b = clampd(finite_or(s.w_b, d.w_b), 0.05, 1.0);
+    s.ma_scale_w = clampd(finite_or(s.ma_scale_w, d.ma_scale_w), 0.2, 3.0);
+    s.black_g = std::max(0, std::min(255, s.black_g));
+    s.black_b = std::max(0, std::min(255, s.black_b));
+    for (size_t i = 0; i < s.cm.size(); ++i) s.cm[i] = clampd(finite_or(s.cm[i], d.cm[i]), -2.0, 2.0);  // v0.52
     if (s.lamp_positions.size() > 10) s.lamp_positions.resize(10);  // the TV streams at most 10 lamps
     for (double& p : s.lamp_positions) p = !std::isfinite(p) || p < 0.0 ? -1.0 : std::min(1.0, p);
     s.edge_leds = std::max(0, std::min(10, s.edge_leds));
@@ -109,6 +128,18 @@ cJSON* to_json(const Settings& s) {
     cJSON_AddStringToObject(root, "peak_drift_shape", color_pipeline::drift_shape_name(s.peak_drift_shape));
     cJSON_AddBoolToObject(root, "end_lamps", s.end_lamps);
     cJSON_AddBoolToObject(root, "wb_keep_pure", s.wb_keep_pure);  // v0.49
+    cJSON_AddBoolToObject(root, "hue_internal", s.hue_internal);  // v0.64
+    cJSON_AddBoolToObject(root, "cm_on", s.cm_on);  // v0.52: the calibration's colour matrix
+    {
+        cJSON* cm = cJSON_CreateArray();
+        for (double v : s.cm) cJSON_AddItemToArray(cm, cJSON_CreateNumber(v));
+        cJSON_AddItemToObject(root, "cm", cm);
+    }
+    {  // v0.69: the per-hue table (12 × shift°, saturation gain, level gain)
+        cJSON* ht = cJSON_CreateArray();
+        for (double v : s.hue_table) cJSON_AddItemToArray(ht, cJSON_CreateNumber(std::round(v * 1000) / 1000));
+        cJSON_AddItemToObject(root, "hue_table", ht);
+    }
     cJSON_AddNumberToObject(root, "loss_hold_ms", s.loss_hold_ms);
     cJSON_AddNumberToObject(root, "loss_fade_ms", s.loss_fade_ms);
     cJSON_AddNumberToObject(root, "loss_black_s", s.loss_black_s);
@@ -120,6 +151,25 @@ cJSON* to_json(const Settings& s) {
     cJSON_AddNumberToObject(root, "wb_r", s.wb_r);
     cJSON_AddNumberToObject(root, "wb_g", s.wb_g);
     cJSON_AddNumberToObject(root, "wb_b", s.wb_b);
+    cJSON_AddNumberToObject(root, "trim_warm", s.trim_warm);  // v0.55
+    cJSON_AddNumberToObject(root, "trim_green", s.trim_green);
+    cJSON_AddNumberToObject(root, "saturation", s.saturation);
+    cJSON_AddStringToObject(root, "black_mode", color_pipeline::black_mode_name(s.black_mode));  // v0.62
+    cJSON_AddNumberToObject(root, "black_r", s.black_r);
+    cJSON_AddBoolToObject(root, "dither", s.dither);  // v0.66
+    cJSON_AddNumberToObject(root, "internal_gain", s.internal_gain);  // v0.67
+    cJSON_AddBoolToObject(root, "dark_white", s.dark_white);
+    cJSON_AddBoolToObject(root, "hue_fix", s.hue_fix);  // v0.68
+    cJSON_AddNumberToObject(root, "black_led_r", s.black_led_r);
+    cJSON_AddNumberToObject(root, "black_led_g", s.black_led_g);
+    cJSON_AddNumberToObject(root, "black_led_b", s.black_led_b);
+    cJSON_AddBoolToObject(root, "rgbw", s.rgbw);  // v0.65
+    cJSON_AddNumberToObject(root, "w_r", s.w_r);
+    cJSON_AddNumberToObject(root, "w_g", s.w_g);
+    cJSON_AddNumberToObject(root, "w_b", s.w_b);
+    cJSON_AddNumberToObject(root, "ma_scale_w", s.ma_scale_w);
+    cJSON_AddNumberToObject(root, "black_g", s.black_g);
+    cJSON_AddNumberToObject(root, "black_b", s.black_b);
     cJSON_AddNumberToObject(root, "wear_strength", s.wear_strength);
     cJSON_AddStringToObject(root, "corner_js_curve", color_pipeline::js_curve_name(s.corner_js_curve));
     cJSON_AddNumberToObject(root, "corner_js_full_scale", s.corner_js_full_scale);
@@ -167,6 +217,38 @@ void merge_json(Settings& s, const cJSON* obj) {
             s.peak_drift_shape = color_pipeline::drift_shape_from(ds->valuestring, s.peak_drift_shape);
         s.end_lamps = get_bool(root, "end_lamps", s.end_lamps);
         s.wb_keep_pure = get_bool(root, "wb_keep_pure", s.wb_keep_pure);
+        s.hue_internal = get_bool(root, "hue_internal", s.hue_internal);  // v0.64
+        s.cm_on = get_bool(root, "cm_on", s.cm_on);  // v0.52
+        cJSON* cmj = cJSON_GetObjectItemCaseSensitive(root, "cm");
+        if (cJSON_IsArray(cmj) && cJSON_GetArraySize(cmj) == 9) {  // all 9 numbers, or not taken at all
+            std::array<double, 9> v{};
+            bool ok = true;
+            int i = 0;
+            cJSON* it = nullptr;
+            cJSON_ArrayForEach(it, cmj) {
+                if (cJSON_IsNumber(it) && std::isfinite(it->valuedouble)) v[i] = it->valuedouble;
+                else ok = false;
+                ++i;
+            }
+            if (ok) s.cm = v;
+        }
+        cJSON* htj = cJSON_GetObjectItemCaseSensitive(root, "hue_table");  // v0.69: all 36, clamped per column
+        if (cJSON_IsArray(htj) && cJSON_GetArraySize(htj) == 36) {
+            std::array<double, 36> v{};
+            bool ok = true;
+            int i = 0;
+            cJSON* it = nullptr;
+            cJSON_ArrayForEach(it, htj) {
+                if (!cJSON_IsNumber(it) || !std::isfinite(it->valuedouble)) ok = false;
+                else {
+                    const double x = it->valuedouble;
+                    v[i] = i % 3 == 0 ? std::max(-45.0, std::min(45.0, x)) : i % 3 == 1 ? std::max(0.5, std::min(2.0, x))
+                                                                                       : std::max(0.3, std::min(2.0, x));
+                }
+                ++i;
+            }
+            if (ok) s.hue_table = v;
+        }
         s.loss_hold_ms = get_num(root, "loss_hold_ms", s.loss_hold_ms);
         s.loss_fade_ms = get_num(root, "loss_fade_ms", s.loss_fade_ms);
         s.loss_black_s = get_num(root, "loss_black_s", s.loss_black_s);
@@ -184,6 +266,26 @@ void merge_json(Settings& s, const cJSON* obj) {
         s.wb_r = get_num(root, "wb_r", s.wb_r);
         s.wb_g = get_num(root, "wb_g", s.wb_g);
         s.wb_b = get_num(root, "wb_b", s.wb_b);
+        s.trim_warm = get_num(root, "trim_warm", s.trim_warm);  // v0.55
+        s.trim_green = get_num(root, "trim_green", s.trim_green);
+        s.saturation = get_num(root, "saturation", s.saturation);
+        cJSON* bmj = cJSON_GetObjectItemCaseSensitive(root, "black_mode");  // v0.62
+        if (cJSON_IsString(bmj) && bmj->valuestring) s.black_mode = color_pipeline::black_mode_from(bmj->valuestring, s.black_mode);
+        s.black_r = get_int("black_r", s.black_r);
+        s.dither = get_bool(root, "dither", s.dither);  // v0.66
+        s.internal_gain = get_num(root, "internal_gain", s.internal_gain);  // v0.67
+        s.dark_white = get_bool(root, "dark_white", s.dark_white);
+        s.hue_fix = get_bool(root, "hue_fix", s.hue_fix);  // v0.68
+        s.black_led_r = get_num(root, "black_led_r", s.black_led_r);
+        s.black_led_g = get_num(root, "black_led_g", s.black_led_g);
+        s.black_led_b = get_num(root, "black_led_b", s.black_led_b);
+        s.rgbw = get_bool(root, "rgbw", s.rgbw);  // v0.65
+        s.w_r = get_num(root, "w_r", s.w_r);
+        s.w_g = get_num(root, "w_g", s.w_g);
+        s.w_b = get_num(root, "w_b", s.w_b);
+        s.ma_scale_w = get_num(root, "ma_scale_w", s.ma_scale_w);
+        s.black_g = get_int("black_g", s.black_g);
+        s.black_b = get_int("black_b", s.black_b);
         s.wear_strength = get_num(root, "wear_strength", s.wear_strength);
         cJSON* jc = cJSON_GetObjectItemCaseSensitive(root, "corner_js_curve");
         if (cJSON_IsString(jc) && jc->valuestring)
@@ -244,9 +346,23 @@ std::vector<ValidationError> validate_json(const cJSON* obj) {
         {"edge_leds", 0, 10, true},
         {"edge_strength", 0, 1, false},
         {"brightness", 0, 1, false},
-        {"wb_r", 0.2, 1, false},  // v0.48
-        {"wb_g", 0.2, 1, false},
-        {"wb_b", 0.2, 1, false},
+        {"wb_r", 0.1, 1, false},  // v0.48
+        {"wb_g", 0.1, 1, false},
+        {"wb_b", 0.1, 1, false},
+        {"trim_warm", -2, 2, false},  // v0.55
+        {"trim_green", -2, 2, false},
+        {"saturation", 0, 2, false},
+        {"black_r", 0, 255, true},  // v0.62
+        {"black_led_r", 0, 16, false},  // v0.66
+        {"internal_gain", 1, 8, false},  // v0.67
+        {"black_led_g", 0, 16, false},
+        {"black_led_b", 0, 16, false},
+        {"w_r", 0.05, 1, false},  // v0.65
+        {"w_g", 0.05, 1, false},
+        {"w_b", 0.05, 1, false},
+        {"ma_scale_w", 0.2, 3, false},
+        {"black_g", 0, 255, true},
+        {"black_b", 0, 255, true},
         {"corner_js_full_scale", 1, 255, false},
         {"wear_strength", 0, 1, false},
     };
@@ -261,6 +377,7 @@ std::vector<ValidationError> validate_json(const cJSON* obj) {
         {"edge_source", {"auto", "lamps", "jointspace"}},
         {"peak_drift_shape", {"sine", "triangle"}},
         {"corner_js_curve", {"linear", "srgb"}},
+        {"black_mode", {"tv", "off", "colour", "auto", "led"}},  // v0.62, auto v0.65, led v0.66
     };
     auto fmt = [](double v) {
         char buf[32];
@@ -293,7 +410,21 @@ std::vector<ValidationError> validate_json(const cJSON* obj) {
                 std::find(c.values.begin(), c.values.end(), it->valuestring) == c.values.end())
                 errs.push_back({key, "must be one of: " + list});
         }
-        if (key == "diffuser" || key == "end_lamps" || key == "wb_keep_pure") {
+        if (key == "hue_table") {  // v0.69
+            known = true;
+            bool ok = cJSON_IsArray(it) && cJSON_GetArraySize(it) == 36;
+            const cJSON* p = nullptr;
+            if (ok) cJSON_ArrayForEach(p, it) if (!cJSON_IsNumber(p) || !std::isfinite(p->valuedouble)) ok = false;
+            if (!ok) errs.push_back({key, "36 numbers are needed (12 × shift, saturation, level)"});
+        }
+        if (key == "cm") {  // v0.52
+            known = true;
+            bool ok = cJSON_IsArray(it) && cJSON_GetArraySize(it) == 9;
+            const cJSON* p = nullptr;
+            if (ok) cJSON_ArrayForEach(p, it) if (!cJSON_IsNumber(p) || !std::isfinite(p->valuedouble) || p->valuedouble < -2 || p->valuedouble > 2) ok = false;
+            if (!ok) errs.push_back({key, "9 numbers between -2 and 2 are needed"});
+        }
+        if (key == "diffuser" || key == "end_lamps" || key == "wb_keep_pure" || key == "cm_on" || key == "hue_internal" || key == "rgbw" || key == "dither" || key == "dark_white" || key == "hue_fix") {
             known = true;
             if (!cJSON_IsBool(it)) errs.push_back({key, "true or false is needed"});
         }

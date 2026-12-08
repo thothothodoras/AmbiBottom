@@ -146,11 +146,16 @@ int timer_get(void* data) {
 }
 
 int psk_callback(void* p_psk, mbedtls_ssl_context* ssl, const unsigned char* identity, size_t identity_len) {
-    const auto* lookup = static_cast<const PskLookup*>(p_psk);
-    const std::string id(reinterpret_cast<const char*>(identity), identity_len);
-    const std::vector<uint8_t> key = (*lookup)(id);
-    if (key.empty()) return -1;
-    return mbedtls_ssl_set_hs_psk(ssl, key.data(), key.size());
+    // v0.71 (ultra review): called through mbedTLS C frames - an exception must not cross them
+    try {
+        const auto* lookup = static_cast<const PskLookup*>(p_psk);
+        const std::string id(reinterpret_cast<const char*>(identity), identity_len);
+        const std::vector<uint8_t> key = (*lookup)(id);
+        if (key.empty()) return -1;
+        return mbedtls_ssl_set_hs_psk(ssl, key.data(), key.size());
+    } catch (...) {
+        return -1;  // the handshake fails; the TV tries again
+    }
 }
 
 bool stopping(const Options& o) { return o.stop && o.stop->load(); }
@@ -348,7 +353,7 @@ void run_server(const Options& opts, const PskLookup& psk_lookup, const FrameHan
         if (opts.on_handshake) opts.on_handshake(true, peer, "");
 
         // ---- stream -----------------------------------------------------------
-        std::vector<uint8_t> buf(1500);
+        static std::array<uint8_t, 1500> buf;  // v0.71 (ultra review): static, not a heap block per session
         auto last_frame = Clock::now();
         for (;;) {
             if (stopping(opts)) break;

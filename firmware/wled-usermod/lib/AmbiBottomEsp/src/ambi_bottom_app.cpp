@@ -16,6 +16,7 @@
 #include <thread>
 #include <map>
 #include <mutex>
+#include <new>
 
 #include "ambi_dtls.h"
 #include "bridge_identity.hpp"
@@ -33,8 +34,107 @@ namespace ambi_bottom {
 
 namespace {
 
+// v0.74.1: the look of the author's TV (2026-12-04, Philips 65OLED707, WS2812B 30 LED/m, eye-tuned at Ambilight 3):
+// colours like the TV's own LEDs × 4, per-hue table, the camera calibration matrix of that strip, LED black,
+// dithering, dark white point, zones blend with lamp corners. Hardware and safety fields (LED count, current
+// limit, mA per LED) are NOT here: a fresh install keeps the safe library defaults for those.
+const char* first_install_json() {
+    return R"({"hue_internal":true,"internal_gain":4,"hue_fix":true,)"
+           R"("hue_table":[3,1,1.05,22,1,1.05,-12,1.1,1.1,9,1,1,11,1.08,1,8,1.25,1,-1,1.22,1,-6,1.14,1,-8,1.15,1,15,1.05,1,21,1.03,1.1,16,1,1.1],)"
+           R"("cm_on":true,"cm":[0.7087,0.06,0,0.0056,0.33,0.03,0.01,0,0.3364],"wb_g":0.38,"wb_b":0.22,"wb_keep_pure":false,)"
+           R"("black_mode":"led","black_r":3,"black_g":4,"black_b":7,"black_led_r":1.4,"black_led_g":1,"black_led_b":0.85,)"
+           R"("dither":true,"dark_white":true,"blend_mode":"zones_mid","corner_mode":"lamp","edge_leds":4,"edge_strength":0.8})";
+}
+color_pipeline::Settings first_install_settings() {
+    color_pipeline::Settings s;
+    cJSON* o = cJSON_Parse(first_install_json());
+    if (cJSON_IsObject(o)) settings::merge_json(s, o);
+    if (o) cJSON_Delete(o);
+    settings::sanitize(s);
+    return s;
+}
+
 double mono_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// v0.76 (user 2026-12-06): the boot intro. While the TV boots, its Ambilight plays a ~18 s flow in Google's four
+// colours (video 2026-12-06: left red -> purple -> blue, then dims; right green -> yellow; the colours start ~2 s
+// after the Philips logo). The TV's Hue app is not running yet, so nothing reaches us: the strip plays its own
+// version. Keys: time (s), left end colour, right end colour (sRGB 0..255); between keys the colour moves in
+// linear light (red -> blue passes purple, as on the TV). The strip's middle mixes the two ends.
+struct IntroKey {
+    double t;
+    uint8_t l[3], r[3];
+};
+const IntroKey kIntroKeys[] = {
+    {0.0, {0, 0, 0}, {0, 0, 0}},
+    {0.6, {234, 67, 53}, {52, 168, 83}},     // red | green
+    {2.0, {234, 67, 53}, {52, 168, 83}},
+    {5.0, {66, 133, 244}, {52, 168, 83}},    // blue | green
+    {9.0, {66, 133, 244}, {52, 168, 83}},
+    {11.5, {66, 133, 244}, {251, 188, 5}},   // blue | yellow
+    {15.8, {66, 133, 244}, {251, 188, 5}},   // v0.79: both full to the end (video 2026-12-06 21:48: TV 17.1 s)
+    {16.6, {0, 0, 0}, {251, 188, 5}},        // the left side dims first
+    {17.2, {0, 0, 0}, {0, 0, 0}},
+};
+// The level the TV's frames carry for full colours at the author's Ambilight brightness 3/10 (bri8 77 for white,
+// red, green, blue and yellow alike, results/patterns 2026-11-06); the strip settings (internal gain, brightness,
+// the current limit) then apply as to any frame.
+constexpr double kIntroLevel = 77.0 / 255.0;
+
+double srgb_lin(double c) { return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); }
+double lin_srgb(double c) { return c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055; }
+
+}  // namespace
+
+double intro_length_s() { return kIntroLengthDefault; }
+
+void intro_colour(double t, double u, double out[3], double length) {
+    constexpr size_t n = sizeof(kIntroKeys) / sizeof(kIntroKeys[0]);
+    // v0.80: the last three keys (hold / left dark / end) move with the length, as offsets from the table's end
+    const double table_end = kIntroKeys[n - 1].t;
+    length = std::max(13.0, std::min(20.0, length));
+    auto key_t = [&](size_t i) { return i + 3 >= n ? kIntroKeys[i].t - table_end + length : kIntroKeys[i].t; };
+    out[0] = out[1] = out[2] = 0.0;
+    if (t <= 0.0 || t >= length) return;
+    size_t k = 0;
+    while (k + 2 < n && t >= key_t(k + 1)) ++k;
+    const IntroKey& a = kIntroKeys[k];
+    const IntroKey& b = kIntroKeys[k + 1];
+    const double at = key_t(k), bt = key_t(k + 1);
+    const double f = std::max(0.0, std::min(1.0, (t - at) / (bt - at)));
+    u = std::max(0.0, std::min(1.0, u));
+    const double w = u <= 0.25 ? 0.0 : u >= 0.75 ? 1.0 : (u - 0.25) / 0.5;
+    const double ws = w * w * (3.0 - 2.0 * w);  // smoothstep: the ends keep their side's colour
+    for (int c = 0; c < 3; ++c) {
+        const double l = srgb_lin(a.l[c] / 255.0) * (1.0 - f) + srgb_lin(b.l[c] / 255.0) * f;
+        const double r = srgb_lin(a.r[c] / 255.0) * (1.0 - f) + srgb_lin(b.r[c] / 255.0) * f;
+        out[c] = lin_srgb(l * (1.0 - ws) + r * ws);
+    }
+}
+
+namespace {
+
+// v0.76: an sRGB colour (0..1) as a Hue stream channel: xy from the Wide Gamut D65 matrix (the inverse of the one
+// xy_bri_to_rgb() uses), bri = the TV-like level times the colour's brightest channel.
+// v0.78: gain = the user's intro brightness (1 = kIntroLevel). white = the power-on case: where the colour is dark
+// (its start, the end, a side that fades) the channel is the TV's black floor (xy and bri of the floor the TV sends
+// for a black picture), so the renderer shows the near-black white the way it does for the TV. v0.80: no xy glide
+// any more - the colour fades in its own xy to near dark, then the floor (the TV fades to dark, then white).
+constexpr uint16_t kBootWhiteX16 = 20176, kBootWhiteY16 = 21194, kBootWhiteBri16 = 4112;  // = the TV's floor
+constexpr double kIntroWhiteBelow = 0.06;  // v0.80: colour (max channel, 0..1) below this = the white
+huestream::Channel intro_channel(const std::string& id, const double c[3], double gain = 1.0, bool white = false) {
+    const double r = srgb_lin(c[0]), g = srgb_lin(c[1]), b = srgb_lin(c[2]);
+    const double X = r * 0.664511 + g * 0.154324 + b * 0.162028;
+    const double Y = r * 0.283881 + g * 0.668433 + b * 0.047685;
+    const double Z = r * 0.000088 + g * 0.072310 + b * 0.986039;
+    const double m = std::max({c[0], c[1], c[2]});
+    const double sum = X + Y + Z, level = std::min(1.0, kIntroLevel * gain * m);
+    auto u16 = [](double v) { return static_cast<uint16_t>(std::lround(std::max(0.0, std::min(1.0, v)) * 65535.0)); };
+    if (white && (sum <= 1e-6 || m < kIntroWhiteBelow)) return huestream::Channel{id, kBootWhiteX16, kBootWhiteY16, kBootWhiteBri16};
+    if (sum <= 1e-6 || level < 0.004) return huestream::Channel{id, 0, 0, 0};
+    return huestream::Channel{id, u16(X / sum), u16(Y / sum), u16(level)};
 }
 
 std::string to_hex(const uint8_t* data, size_t len) {
@@ -211,6 +311,28 @@ struct App::Impl {
     tv_lock::Tracker lock;
     color_pipeline::StreamRenderer renderer;
     color_pipeline::Settings strip;
+    bool strip_preview = false;  // v0.51: wb / brightness from the sliders, not saved yet
+    struct Asker {  // v0.52: «who is asking»
+        std::string ip, kind, what, ua;
+        unsigned count = 0;
+        int64_t first_ms = 0, last_ms = 0;
+        bool answered = false;
+    };
+    std::mutex askers_mu;
+    std::vector<Asker> askers;
+    color_pipeline::Settings strip_saved;  // v0.51: what is saved, while strip_preview
+    struct Mailbox {  // v0.55: the companion's remote control (RAM only, ~1 KB)
+        unsigned seq = 0;
+        std::string cmd;              // lock / start / stop / cancel / try / untry / keep ("" = none yet)
+        int arg = 0;                  // v0.60: keep -> the slot 1..3
+        std::string what;             // v0.61: cast -> the colour / video, start -> quick / full
+        double cmd_t = -1.0;
+        unsigned ack = 0;             // the last command the phone has taken
+        std::string phone;            // the phone's status object, as JSON text (<= 600 bytes)
+        double phone_t = -1.0;
+    };
+    std::mutex mail_mu;
+    Mailbox mail;
     bool stream_active = false;
     bool in_session = false;
     bool old_session = false;
@@ -218,6 +340,7 @@ struct App::Impl {
     std::string old_session_ip;
     double old_session_since = -1.0;  // v0.37: start of this old-session episode (the nudge stops after 90 s)
     unsigned long nudges = 0;          // 503s sent to make the TV reconnect
+    unsigned long stuck_nudges = 0;  // v0.65..v0.69.1 (the nudge is gone since v0.70; kept 0 for the diag field)
     std::mutex log_mu;
     struct LogLine {
         double t, last;
@@ -241,6 +364,157 @@ struct App::Impl {
     bool release_pending = false;
     std::deque<double> frame_times;
 
+    // v0.72 (2026-12-01: the TV left the stream for its LightGroup path - single PUT /lights/<id>/state, ~8 a
+    // second - and the strip stayed dark for 4.4 h until Ambilight+hue off / on): while no stream frame comes
+    // and the TV sends lamp commands, the strip follows them. Each command glides over its transitiontime
+    // (Hue default 400 ms); frames of the same shape as the stream's (XY + bri) go through the same pipeline.
+    struct RestLamp {
+        double fx = 0.3127, fy = 0.329, fb = 0.0;  // where the glide started
+        double x = 0.3127, y = 0.329, b = 0.0;     // its target
+        double level = 0.0;                         // the lamp's bri while on
+        bool on = true;
+        double t0 = -1.0, dur = 0.0;
+    };
+    static constexpr size_t kRestStartCmds = 6;   // lamp commands within 2 s before the strip follows them
+    static constexpr double kRestEndS = 3.0;       // no lamp command for this long: stop (the strip fades as after a stream)
+    static constexpr double kRestFrameS = 0.04;    // 25 frames a second, like the stream
+    // v0.73: the lamp commands' bri is NOT the stream's. Recorded 2026-12-04 (7 min of TV, Ambilight 3, 674
+    // samples, corner lamps vs the JointSpace bottom zones of the sides): black = bri ~0.33 (sides 0), and
+    // side ≈ 816·(bri − 0.34)², i.e. the stream's equivalent sqrt(side / 255) ≈ 1.79·(bri − 0.34). v0.72 used the
+    // bri as it came: a dark scene showed as a ~33 % warm white (user: «πολύ φωτεινό, εντελώς λάθος»).
+    static constexpr double kRestBriFloor = 0.34;
+    // 1.79 from the fit; on the device (v0.73.1, 118 samples, sides >= 8) the bottom came out 8 % above the
+    // sides (median) -> 1.79 / sqrt(1.08) = 1.72
+    static constexpr double kRestBriGain = 1.72;
+    // at or below the stream's own black (bri16 4112 at the TV's floor xy) the frame carries exactly that
+    // value, so black_mode «led» gives the same black as with the stream
+    static constexpr uint16_t kFloorX16 = 20176, kFloorY16 = 21194, kFloorBri16 = 4112;
+    std::map<std::string, RestLamp> rest_lamps;
+    std::deque<double> rest_times;
+    double rest_last = -1.0, rest_frame_t = -1.0, stream_last = -1.0;
+    bool rest_on = false;
+    unsigned long rest_cmds = 0, rest_frames = 0, rest_episodes = 0;
+    // v0.73: stream.active released by us after kStreamIdleS without data
+    static constexpr double kStreamIdleS = 10.0;
+    double stream_active_since = -1.0;
+    unsigned long stream_releases = 0;
+
+    static void rest_value(const RestLamp& l, double now, double& x, double& y, double& b) {
+        const double f = l.dur <= 0.0 || l.t0 < 0.0 ? 1.0 : std::min(1.0, std::max(0.0, (now - l.t0) / l.dur));
+        x = l.fx + (l.x - l.fx) * f;
+        y = l.fy + (l.y - l.fy) * f;
+        b = l.fb + (l.b - l.fb) * f;
+    }
+    // under state_mu
+    void on_light_command(const hue_core::LightCommand& c, double now) {
+        RestLamp& l = rest_lamps[c.lamp_id];
+        double cx, cy, cb;
+        rest_value(l, now, cx, cy, cb);
+        l.fx = cx;
+        l.fy = cy;
+        l.fb = cb;
+        if (c.on >= 0) l.on = c.on == 1;
+        if (c.bri >= 0) l.level = c.bri / 254.0;
+        if (c.x >= 0.0 && c.y >= 0.0) {
+            l.x = c.x;
+            l.y = c.y;
+        }
+        l.b = l.on ? l.level : 0.0;
+        l.t0 = now;
+        l.dur = c.transition_ds >= 0 ? c.transition_ds / 10.0 : 0.4;
+        if (c.from_group) return;  // a group command alone (the TV sends one when a stream ends) starts nothing
+        // v0.73: after a restart without a stream the TV's address was unknown and JointSpace stayed off
+        if (tv_ip_seen.empty() && !c.src_ip.empty() && c.src_ip != "0.0.0.0") tv_ip_seen = c.src_ip;
+        ++rest_cmds;
+        rest_last = now;
+        rest_times.push_back(now);
+        while (!rest_times.empty() && now - rest_times.front() > 2.0) rest_times.pop_front();
+    }
+    // under state_mu, from poll_leds
+    void rest_tick(double now) {
+        const bool stream_recent = stream_last >= 0.0 && now - stream_last < 1.5;
+        while (!rest_times.empty() && now - rest_times.front() > 2.0) rest_times.pop_front();
+        if (!rest_on) {
+            if (stream_recent || rest_times.size() < kRestStartCmds) return;
+            rest_on = true;
+            ++rest_episodes;
+            rest_frame_t = -1.0;
+            add_log("The TV sends single lamp commands (no stream): the strip follows them");
+        } else if (stream_recent || rest_last < 0.0 || now - rest_last > kRestEndS) {
+            rest_on = false;
+            add_log(stream_recent ? "Stream back: single lamp commands no longer drawn" : "Single lamp commands stopped");
+            return;
+        }
+        if (rest_frame_t >= 0.0 && now - rest_frame_t < kRestFrameS) return;
+        rest_frame_t = now;
+        huestream::Frame f;
+        f.major = 1;
+        f.minor = 0;
+        f.colorspace = 1;
+        f.channels.reserve(lamp_names.size());
+        for (size_t i = 0; i < lamp_names.size(); ++i) {
+            const std::string id = std::to_string(i + 1);
+            double x = 0.3127, y = 0.329, b = 0.0;
+            auto it = rest_lamps.find(id);
+            if (it != rest_lamps.end()) rest_value(it->second, now, x, y, b);
+            auto u16 = [](double v) { return static_cast<uint16_t>(std::lround(std::max(0.0, std::min(1.0, v)) * 65535.0)); };
+            const double eq = std::max(0.0, std::min(1.0, (b - kRestBriFloor) * kRestBriGain));  // v0.73
+            if (b < 0.01) f.channels.push_back(huestream::Channel{id, kFloorX16, kFloorY16, 0});  // off (on:false)
+            else if (u16(eq) <= kFloorBri16) f.channels.push_back(huestream::Channel{id, kFloorX16, kFloorY16, kFloorBri16});
+            else f.channels.push_back(huestream::Channel{id, u16(x), u16(y), u16(eq)});
+        }
+        ++rest_frames;
+        process_frame(std::move(f), now);
+    }
+
+    // v0.76: the boot intro (see kIntroKeys). intro_start = the mono time of its t = 0 (ahead of now = waiting);
+    // < 0 = off. A TV stream or the TV's lamp commands end it at once; under state_mu.
+    double intro_start = -1.0;
+    double intro_frame_t = -1.0;
+    unsigned long intro_plays = 0;
+    bool intro_white = false;        // v0.78: the power-on white before / after the intro
+    bool intro_done_logged = false;
+    double intro_gain = 1.0;         // v0.78
+    double intro_white_after = App::kIntroWhiteAfterS;
+    double intro_len = kIntroLengthDefault;  // v0.80
+    void intro_tick(double now) {
+        if (intro_start < 0.0) return;
+        const bool stream_recent = stream_last >= 0.0 && now - stream_last < 1.5;
+        if (stream_recent || rest_on) {
+            intro_start = -1.0;
+            add_log("Boot intro: the TV took over");
+            return;
+        }
+        const double t = now - intro_start, len = intro_len;
+        if (t < 0.0 && !intro_white) return;
+        if (t > len) {
+            if (!intro_done_logged) {
+                intro_done_logged = true;
+                add_log(intro_white ? "Boot intro done; the white stays until the TV's picture" : "Boot intro done");
+            }
+            if (!intro_white || t > len + intro_white_after) {
+                if (intro_white) add_log("Boot white off: no picture from the TV after the intro");
+                intro_start = -1.0;
+                return;
+            }
+        }
+        if (intro_frame_t >= 0.0 && now - intro_frame_t < kIntroFrameS) return;
+        intro_frame_t = now;
+        huestream::Frame f;
+        f.major = 1;
+        f.minor = 0;
+        f.colorspace = 1;
+        const size_t n = lamp_names.size();
+        f.channels.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            double c[3];
+            intro_colour(t, n > 1 ? static_cast<double>(i) / (n - 1) : 0.5, c, len);  // black outside 0..len
+            f.channels.push_back(intro_channel(std::to_string(i + 1), c, intro_gain, intro_white));
+        }
+        process_frame(std::move(f), now, true);
+    }
+    static constexpr double kIntroFrameS = 0.04;  // 25 frames a second, like the TV
+
     std::atomic<bool> stop{false};
     std::atomic<bool> drop{false};
 
@@ -261,6 +535,8 @@ struct App::Impl {
     double js_pair_time = -1.0, js_pair_deadline = -1.0;
     // v0.44: diagnostics (under state_mu)
     unsigned long hs_ok = 0, hs_fail = 0, js_fail = 0, js_lowmem = 0;  // v0.47: js_lowmem
+    long js_cost = -1;      // v0.57: free heap before the JointSpace connection minus after its first answer (B)
+    long js_free_live = -1; // v0.57: the free heap at the last JointSpace answer
     int hs_fail_streak = 0, js_fail_streak = 0;
     double hs_last_time = -1.0;
     std::string hs_last_error;
@@ -295,6 +571,8 @@ struct App::Impl {
     std::deque<double> js_times;
     color_pipeline::Corners corner_last;
     double corner_weight = 0.0, corner_time = 0.0;
+    color_pipeline::CornerFreshness corner_fresh;  // v0.61
+    double corner_fresh_now = 1.0, hue_level_now = -1.0;
     static constexpr double kJsMaxAgeS = 2.5;      // as the Linux monitor: older = not live
     static constexpr double kCornerFadeMs = 1000.0;  // as the Linux bridge
 
@@ -328,9 +606,13 @@ struct App::Impl {
         if (!want) corner_weight = 0.0;
         else if (live) corner_weight = std::min(1.0, corner_weight + step);
         else corner_weight = std::max(0.0, corner_weight - step);
-        if (corner_weight <= 0.0) return nullptr;
+        // v0.61: and only as fresh as the side sample is (age, scene cut)
+        corner_fresh_now = live ? corner_fresh.factor(now, js_ok_time, hue_level_now) : 0.0;
+        if (!live && hue_level_now >= 0.0) corner_fresh.factor(now, -1e9, hue_level_now);  // keep seeing cuts
+        const double w = corner_weight * (live ? corner_fresh_now : 1.0);
+        if (w <= 0.0) return nullptr;
         out = corner_last;
-        out.weight = corner_weight;
+        out.weight = w;
         return &out;
     }
 
@@ -353,6 +635,8 @@ struct App::Impl {
                                 old_session_since >= 0 && now - old_session_since <= 90.0;
             if (active && (nudges++ % 4) == 0)
                 AMBI_LOG("[app] %s streams from an old session: lamp check answered 503 so the TV reconnects\n", src.c_str());
+            // v0.70: the v0.65 «stuck stream» nudge is gone (2026-11-29 it kept the TV from setting up a new session
+            // for 25 min; v0.69.1 had switched it off)
             return active;
         };
         o.require_link_button = true;  // on the ESP pairing is ALWAYS by the button
@@ -364,6 +648,13 @@ struct App::Impl {
             std::lock_guard<std::mutex> lk(state_mu);
             lock.lightgroup_used();
         };
+        o.on_light_command = [this](const hue_core::LightCommand& c) {  // v0.72
+            try {
+                std::lock_guard<std::mutex> lk(state_mu);
+                on_light_command(c, mono_s());
+            } catch (const std::bad_alloc&) {
+            }
+        };
         o.on_stream_active = [this](const std::string&, const std::string& group, bool active,
                                     const std::vector<std::string>& lamp_ids) {
             AMBI_LOG("[app] group %s stream.active=%s (%u lamps)\n", group.c_str(), active ? "true" : "false",
@@ -373,6 +664,7 @@ struct App::Impl {
             // The TV sends false, then true, then a NEW handshake and gives it
             // tv_dtls_limit_s. On false: free the DTLS server at once.
             if (active) {
+                stream_active_since = mono_s();  // v0.73
                 lock.stream_requested(mono_s());
             } else {
                 lock.stream_released();
@@ -385,6 +677,7 @@ struct App::Impl {
         // v0.37: the strip settings saved from the page (NVS key "strip"); the
         // usermod's own fields are applied on top by set_strip() right after.
         const std::string saved = platform.load ? platform.load("strip") : std::string();
+        if (saved.empty() && config.first_install_profile) strip = first_install_settings();  // v0.74.1
         if (!saved.empty()) {
             cJSON* obj = cJSON_Parse(saved.c_str());
             if (cJSON_IsObject(obj)) settings::merge_json(strip, obj);
@@ -479,9 +772,21 @@ struct App::Impl {
         }
         const double now = mono_s();
         std::lock_guard<std::mutex> lk(state_mu);
+        stream_last = now;  // v0.72
+        process_frame(std::move(frame), now);
+    }
+    // v0.72: a stream frame, or one made from the lamp commands; under state_mu
+    // v0.76: intro = a frame of the boot intro (no wear log, the Demo stays as it is)
+    void process_frame(huestream::Frame&& frame, double now, bool intro = false) {
         last_channels = frame.channels;
         last_colorspace = frame.colorspace;
         last_version = std::to_string(frame.major) + "." + std::to_string(frame.minor);
+        // v0.61: the frame's mean level (bri for XY+bri, the RGB mean otherwise), for the corners' scene-cut rule
+        if (!frame.channels.empty()) {
+            double sum = 0.0;
+            for (const auto& c : frame.channels) sum += frame.colorspace == 1 ? c.c / 65535.0 : (c.a + c.b + c.c) / (3.0 * 65535.0);
+            hue_level_now = sum / frame.channels.size();
+        }
         color_pipeline::Corners corners;
         const color_pipeline::Corners* cp = corners_for(strip, static_cast<int>(frame.channels.size()), now, corners);
         // v0.41: wear-aware limiter, from the mAh since the strip was mounted (refreshed once a minute)
@@ -515,13 +820,13 @@ struct App::Impl {
             new_leds = true;
             // v0.43 (user 2026-11-19): the TV streams -> the Demo switches itself off, so it never
             // plays after the TV goes to standby (the TV's USB port stays powered then)
-            if (demo.on) {
+            if (demo.on && !intro) {
                 demo.on = false;
                 add_log("Demo off: the TV is streaming");
             }
             // v0.41: the wear log - only while the strip shows the TV (Start); stopped = WLED's effects
             // are on the strip, not these frames. Saved from the usermod's loop, not from this task.
-            if (stats && running) {
+            if (stats && running && !intro) {
                 const double dt = last_stats_frame < 0 ? 0.0 : now - last_stats_frame;
                 stats->add_frame(renderer.leds(), strip, renderer.info(), epoch(), dt, false);
             }
@@ -562,11 +867,25 @@ App::HttpResponse App::http(const std::string& method, const std::string& path, 
         for (size_t i = 5; i < 37 && hex; ++i) hex = std::isxdigit(static_cast<unsigned char>(shown[i])) != 0;
         if (hex) shown = shown.substr(0, 13) + "..." + shown.substr(37);
     }
+    // v0.71 (ultra review): a bounded line - long distinct paths from the LAN could pin 60 × KB in the log
+    if (shown.size() > 96) shown = shown.substr(0, 96) + "...";
+    // v0.72: the TV's single lamp commands (~8 a second, lamps 1..5 in turn) as ONE counted line, not 60 lines
+    // that push everything else out of the log
+    bool lamp_cmd = false;
+    if (method == "PUT" && r.status == 200) {
+        const size_t lp = shown.find("/lights/");
+        const size_t sp = lp == std::string::npos ? lp : shown.find("/state", lp + 8);
+        if (sp != std::string::npos && sp + 6 == shown.size()) {
+            shown = shown.substr(0, lp) + "/lights/*/state";
+            lamp_cmd = true;
+        }
+    }
     std::string line = src_ip + " " + method + " " + shown + " -> " + std::to_string(r.status);
     if (!body.empty()) {
         // the TV's stream on/off is worth seeing; nothing else from a body is logged
         if (body.find("\"active\":true") != std::string::npos || body.find("\"active\": true") != std::string::npos) line += " (stream.active=true)";
         else if (body.find("\"active\":false") != std::string::npos || body.find("\"active\": false") != std::string::npos) line += " (stream.active=false)";
+        else if (lamp_cmd) line += " (lamp commands)";
         else line += " (" + std::to_string(body.size()) + " B)";
     }
     impl_->add_log(line);
@@ -579,6 +898,67 @@ std::vector<std::string> App::ssdp_replies(const std::string& datagram) {
     if (st.empty()) return out;
     for (int v : ssdp_text::answers(st, impl_->identity)) out.push_back(ssdp_text::search_reply(impl_->identity, v));
     return out;
+}
+
+namespace {
+std::string print_and_delete(cJSON* o);  // below
+}  // namespace
+
+void App::note_asker(const std::string& ip, const std::string& kind, const std::string& what, const std::string& ua,
+                     bool answered) {
+    auto cut = [](const std::string& s, size_t n) { return s.size() > n ? s.substr(0, n) : s; };
+    const std::string w = cut(what, 96), u = cut(ua.empty() ? std::string("-") : ua, 160);
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(impl_->askers_mu);
+    for (auto& a : impl_->askers) {
+        if (a.ip == ip && a.kind == kind && a.what == w && a.ua == u) {
+            a.count++;
+            a.last_ms = now;
+            a.answered = a.answered || answered;
+            return;
+        }
+    }
+    if (impl_->askers.size() >= 16) {  // the one heard from longest ago goes
+        auto old = std::min_element(impl_->askers.begin(), impl_->askers.end(),
+                                    [](const Impl::Asker& x, const Impl::Asker& y) { return x.last_ms < y.last_ms; });
+        impl_->askers.erase(old);
+    }
+    Impl::Asker a;
+    a.ip = ip;
+    a.kind = kind;
+    a.what = w;
+    a.ua = u;
+    a.count = 1;
+    a.first_ms = a.last_ms = now;
+    a.answered = answered;
+    impl_->askers.push_back(a);
+}
+
+std::string App::discovery_json() {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "available", true);
+    cJSON_AddBoolToObject(o, "can_edit", false);
+    cJSON_AddBoolToObject(o, "hue_only", true);
+    cJSON_AddNumberToObject(o, "now_ms", (double)now);
+    cJSON* list = cJSON_AddArrayToObject(o, "askers");
+    std::lock_guard<std::mutex> lk(impl_->askers_mu);
+    for (const auto& a : impl_->askers) {
+        cJSON* it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "ip", a.ip.c_str());
+        cJSON_AddStringToObject(it, "kind", a.kind.c_str());
+        cJSON_AddStringToObject(it, "what", a.what.c_str());
+        cJSON_AddStringToObject(it, "ua", a.ua.c_str());
+        cJSON_AddNumberToObject(it, "count", a.count);
+        cJSON_AddNumberToObject(it, "first_ago_ms", (double)(now - a.first_ms));
+        cJSON_AddNumberToObject(it, "last_ago_ms", (double)(now - a.last_ms));
+        cJSON_AddBoolToObject(it, "answered", a.answered);
+        cJSON_AddBoolToObject(it, "hue_search", a.kind == "ssdp" && a.answered);
+        cJSON_AddItemToArray(list, it);
+    }
+    return print_and_delete(o);
 }
 
 std::vector<std::string> App::ssdp_notifies() {
@@ -605,6 +985,7 @@ void App::run_dtls() {
     o.drop_session = &impl_->drop;
     Impl* impl = impl_;
     o.on_handshake = [impl](bool ok, const std::string& ip, const std::string& detail) {
+      try {  // v0.71 (ultra review): an out-of-memory here must not end the DTLS task (std::terminate)
         std::lock_guard<std::mutex> lk(impl->state_mu);
         if (ok) impl->tv_ip_seen = ip;  // v0.37: JointSpace asks the same TV
         // v0.44: diagnostics
@@ -625,8 +1006,11 @@ void App::run_dtls() {
         } else if (!ok) {
             AMBI_LOG("[app] DTLS handshake from %s FAILED (%s)\n", ip.c_str(), detail.c_str());
         }
+      } catch (const std::bad_alloc&) {
+      }
     };
     o.on_old_session = [impl](const std::string& ip, uint64_t, bool active) {
+      try {  // v0.71 (ultra review)
         std::lock_guard<std::mutex> lk(impl->state_mu);
         const double now = mono_s();
         if (active && (!impl->old_session || ip != impl->old_session_ip || now - impl->old_session_seen > 10.0))
@@ -637,6 +1021,8 @@ void App::run_dtls() {
         impl->old_session = active;
         impl->old_session_ip = ip;
         impl->old_session_seen = now;
+      } catch (const std::bad_alloc&) {
+      }
     };
     o.on_session = [impl](bool in_session) {
         std::lock_guard<std::mutex> lk(impl->state_mu);
@@ -644,7 +1030,14 @@ void App::run_dtls() {
     };
     ambi_dtls::run_server(
         o, [impl](const std::string& username) { return impl->store.psk_for(username); },
-        [impl](const uint8_t* data, size_t len) { impl->on_frame(data, len); });
+        [impl](const uint8_t* data, size_t len) {
+            try {  // v0.63: a failed allocation drops this frame (counted as bad) instead of abort()
+                impl->on_frame(data, len);
+            } catch (const std::bad_alloc&) {
+                std::lock_guard<std::mutex> lk(impl->state_mu);
+                ++impl->bad_frames;
+            }
+        });
 }
 
 void App::stop() { impl_->stop = true; }
@@ -683,9 +1076,14 @@ bool App::poll_leds(double, std::vector<Rgb>& leds, bool* release) {
     if (release) *release = false;
     const double now = mono_s();
     std::lock_guard<std::mutex> lk(impl_->state_mu);
-    if (impl_->lock.check_deadline(now, impl_->renderer.last_frame_time())) {
+    if (impl_->lock.check_deadline(now, impl_->stream_last)) {  // v0.72: stream frames only
         AMBI_LOG("[app] no DTLS handshake within %.0f s of stream.active=true: the TV has locked itself to "
                  "LightGroup (no stream) - it needs a TV RESTART to try again\n", impl_->lock.limit_s());
+    }
+    try {
+        impl_->rest_tick(now);  // v0.72
+        impl_->intro_tick(now);  // v0.76
+    } catch (const std::bad_alloc&) {
     }
     const bool was_driving = impl_->renderer.driving();
     bool show = impl_->new_leds;
@@ -708,8 +1106,45 @@ bool App::poll_leds(double, std::vector<Rgb>& leds, bool* release) {
     if (!show || !impl_->renderer.driving()) return false;
     const auto& src = impl_->renderer.leds();
     leds.resize(src.size());
-    for (size_t i = 0; i < src.size(); ++i) leds[i] = Rgb{src[i].r, src[i].g, src[i].b};
+    if (impl_->strip.rgbw) {  // v0.65
+        for (size_t i = 0; i < src.size(); ++i) {
+            const color_pipeline::RGBW8 c = color_pipeline::to_rgbw(src[i], impl_->strip);
+            leds[i] = Rgb{c.r, c.g, c.b, c.w};
+        }
+    } else {
+        for (size_t i = 0; i < src.size(); ++i) leds[i] = Rgb{src[i].r, src[i].g, src[i].b};
+    }
     return true;
+}
+
+void App::housekeeping(double) {
+    const double now = mono_s();
+    bool release = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        // v0.73.3: ONLY while no DTLS session is open. The TV app sets a «DTLS failed» flag when its stream
+        // connection is lost and then uses lamp commands until the TV restarts (PostALState.mIsDtlsFail, reset
+        // only in its constructor) - so we never close a session the TV still holds, only tidy up after one.
+        if (impl_->stream_active && !impl_->in_session) {
+            // the last sign of life: stream.active=true, the handshake, a frame (the TV must shake hands
+            // within 3 s of stream.active, then frames come 25 a second, also for a still picture)
+            const double since = std::max({impl_->stream_last, impl_->stream_active_since, impl_->hs_last_time});
+            release = since < 0.0 || now - since > Impl::kStreamIdleS;
+        }
+    }
+    if (!release) return;
+    int n = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->http_mu);
+        n = impl_->bridge->release_streams();  // calls on_stream_active(false): DTLS freed, the strip fades
+    }
+    if (n > 0) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->state_mu);
+            impl_->stream_releases++;
+        }
+        impl_->add_log("No stream data for 10 s: stream.active back to false (as a Hue bridge does)");
+    }
 }
 
 Status App::status(double) {
@@ -721,8 +1156,9 @@ Status App::status(double) {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
     s.stream_active = impl_->stream_active;
     s.in_session = impl_->in_session;
-    const double last = impl_->renderer.last_frame_time();
+    const double last = impl_->stream_last;  // v0.72: the stream, not the frames made from lamp commands
     s.live = last >= 0 && now - last < 1.5;
+    s.rest = impl_->rest_on;
     while (!impl_->frame_times.empty() && now - impl_->frame_times.front() > 2.0) impl_->frame_times.pop_front();
     s.fps = impl_->frame_times.size() / 2.0;
     s.frames = impl_->renderer.frames();
@@ -822,6 +1258,13 @@ std::string App::diag_json() {
         const double last = m.renderer.last_frame_time();
         cJSON_AddNumberToObject(o, "frame_age_s", last < 0 ? -1.0 : std::round((now - last) * 100) / 100);
         cJSON_AddNumberToObject(o, "frames", static_cast<double>(m.renderer.frames()));
+        cJSON_AddNumberToObject(o, "stuck_nudges", static_cast<double>(m.stuck_nudges));  // v0.65
+        cJSON_AddNumberToObject(o, "stream_releases", static_cast<double>(m.stream_releases));  // v0.73
+        cJSON_AddBoolToObject(o, "rest_on", m.rest_on);  // v0.72: the strip follows single lamp commands
+        cJSON_AddNumberToObject(o, "rest_cmds", static_cast<double>(m.rest_cmds));
+        cJSON_AddNumberToObject(o, "rest_frames", static_cast<double>(m.rest_frames));
+        cJSON_AddNumberToObject(o, "rest_episodes", static_cast<double>(m.rest_episodes));
+        cJSON_AddNumberToObject(o, "rest_cmd_age_s", m.rest_last < 0 ? -1.0 : std::round((now - m.rest_last) * 10) / 10);
         double fps = 0.0;
         if (m.frame_times.size() >= 2) {
             const double span = m.frame_times.back() - m.frame_times.front();
@@ -837,6 +1280,8 @@ std::string App::diag_json() {
         cJSON_AddNumberToObject(o, "js_ok_age_s", m.js_ok_time < 0 ? -1.0 : std::round((now - m.js_ok_time) * 10) / 10);
         cJSON_AddNumberToObject(o, "js_fail", static_cast<double>(m.js_fail));
         cJSON_AddNumberToObject(o, "js_lowmem", static_cast<double>(m.js_lowmem));
+        cJSON_AddNumberToObject(o, "js_cost", static_cast<double>(m.js_cost));  // v0.57
+        cJSON_AddNumberToObject(o, "js_free_live", static_cast<double>(m.js_free_live));
         cJSON_AddNumberToObject(o, "js_fail_streak", m.js_fail_streak);
         cJSON_AddBoolToObject(o, "demo_on", m.demo.on);
         cJSON_AddBoolToObject(o, "night_now", m.night_now);
@@ -868,19 +1313,22 @@ void App::capture(bool on) {
 
 std::string App::capture_json(unsigned long from) {
     std::string out;
-    out.reserve(4096);
+    // v0.63: ~140 B per row; reserved once so it never doubles while the rows are appended
+    out.reserve(96 + kCaptureRowsPerReply * 150);
     std::lock_guard<std::mutex> lk(impl_->state_mu);
     const unsigned long last = impl_->cap_seq;
     const unsigned long first = last >= Impl::kCapRing ? last - Impl::kCapRing + 1 : 1;
     const unsigned long start = std::max(from + 1, first);
+    const unsigned long stop = std::min(last, start + kCaptureRowsPerReply - 1);  // v0.63
     out += "{\"on\":";
     out += impl_->cap_on ? "true" : "false";
-    out += ",\"next\":" + std::to_string(last);
+    out += ",\"next\":" + std::to_string(start <= last ? stop : last);
+    out += stop < last ? ",\"more\":true" : ",\"more\":false";
     out += ",\"lost\":" + std::to_string(from + 1 < first && from > 0 ? first - from - 1 : 0);
     out += ",\"rows\":[";
     bool firstRow = true;
     if (!impl_->cap.empty()) {
-        for (unsigned long s = start; s <= last; ++s) {
+        for (unsigned long s = start; s <= stop; ++s) {
             const Impl::CapRow& r = impl_->cap[s % Impl::kCapRing];
             if (r.seq != s) continue;
             if (!firstRow) out += ',';
@@ -894,6 +1342,45 @@ std::string App::capture_json(unsigned long from) {
         }
     }
     out += "]}";
+    return out;
+}
+
+std::string App::capture_bin(unsigned long from) {
+    std::string out;
+    out.reserve(16 + kCaptureBinRowsPerReply * 47);
+    auto u8 = [&](unsigned v) { out += static_cast<char>(v & 0xFF); };
+    auto u16 = [&](unsigned v) { u8(v); u8(v >> 8); };
+    auto u32 = [&](unsigned long v) { u16(v & 0xFFFF); u16((v >> 16) & 0xFFFF); };
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    const unsigned long last = impl_->cap_seq;
+    const unsigned long first = last >= Impl::kCapRing ? last - Impl::kCapRing + 1 : 1;
+    const unsigned long start = std::max(from + 1, first);
+    const unsigned long stop = std::min(last, start + kCaptureBinRowsPerReply - 1);
+    out += "AC";
+    u8(1);
+    u8(impl_->cap_on ? 1 : 0);
+    u8(stop < last ? 1 : 0);
+    u32(start <= last ? stop : last);
+    u32(from + 1 < first && from > 0 ? first - from - 1 : 0);
+    const size_t count_at = out.size();
+    u16(0);
+    unsigned rows = 0;
+    if (!impl_->cap.empty()) {
+        for (unsigned long s = start; s <= stop; ++s) {
+            const Impl::CapRow& r = impl_->cap[s % Impl::kCapRing];
+            if (r.seq != s) continue;
+            u32(r.seq);
+            u32(r.t_ms);
+            u8(r.cs);
+            u8(r.n);
+            for (int i = 0; i < 15; ++i) u16(r.v[i]);
+            u8(r.js_ok ? 1 : 0);
+            for (int i = 0; i < 6; ++i) u8(r.js[i]);
+            ++rows;
+        }
+    }
+    out[count_at] = static_cast<char>(rows & 0xFF);
+    out[count_at + 1] = static_cast<char>(rows >> 8);
     return out;
 }
 
@@ -935,6 +1422,62 @@ void App::set_demo(const Demo& d) {
 Demo App::demo() {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
     return impl_->demo;
+}
+
+// v0.76: the boot intro
+bool App::start_intro(double delay_s, bool boot_white) {
+    const double now = mono_s();
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    if ((impl_->stream_last >= 0.0 && now - impl_->stream_last < 1.5) || impl_->rest_on) return false;  // the TV shows
+    impl_->intro_start = now + std::max(0.0, std::min(60.0, delay_s));
+    impl_->intro_frame_t = -1.0;
+    impl_->intro_white = boot_white;
+    impl_->intro_done_logged = false;
+    ++impl_->intro_plays;
+    impl_->add_log(boot_white ? "Boot intro: power-on, the white until the TV's start-up colours"
+                   : delay_s > 0.0 ? "Boot intro: power-on, waiting for the TV's start-up colours" : "Boot intro: played from the page");
+    return true;
+}
+
+void App::set_intro_gain(double gain) {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    impl_->intro_gain = std::isfinite(gain) ? std::max(0.5, std::min(3.0, gain)) : 1.0;
+}
+
+void App::set_intro_length(double s) {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    impl_->intro_len = std::isfinite(s) ? std::max(13.0, std::min(20.0, s)) : kIntroLengthDefault;
+}
+
+void App::set_intro_white_after(double s) {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    impl_->intro_white_after = std::isfinite(s) ? std::max(0.0, std::min(600.0, s)) : kIntroWhiteAfterS;
+}
+
+uint8_t App::dither_level(double v, int led, int ch) { return color_pipeline::dither_level(v, led, ch); }
+
+bool App::boot_white_levels(const std::string& saved_strip, double out[3]) {
+    color_pipeline::Settings s = saved_strip.empty() ? first_install_settings() : color_pipeline::Settings();
+    if (!saved_strip.empty()) {
+        cJSON* obj = cJSON_Parse(saved_strip.c_str());
+        if (cJSON_IsObject(obj)) settings::merge_json(s, obj);
+        if (obj) cJSON_Delete(obj);
+    }
+    settings::sanitize(s);
+    out[0] = s.black_led_r;
+    out[1] = s.black_led_g;
+    out[2] = s.black_led_b;
+    return s.black_mode == color_pipeline::kBlackLed;
+}
+
+void App::stop_intro() {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    impl_->intro_start = -1.0;
+}
+
+double App::intro_time() {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    return impl_->intro_start < 0.0 ? kIntroOff : mono_s() - impl_->intro_start;
 }
 
 bool App::post_demo(const std::string& body) {
@@ -980,27 +1523,70 @@ std::string print_and_delete(cJSON* o) {
     if (text) cJSON_free(text);
     return out;
 }
-cJSON* rgb_array(uint8_t r, uint8_t g, uint8_t b) {
-    cJSON* a = cJSON_CreateArray();
-    cJSON_AddItemToArray(a, cJSON_CreateNumber(r));
-    cJSON_AddItemToArray(a, cJSON_CreateNumber(g));
-    cJSON_AddItemToArray(a, cJSON_CreateNumber(b));
-    return a;
+// v0.72 (heap_min 2.4 KB on 2026-12-03, with the page open while the TV streamed and JointSpace was on):
+// /state had ~470 cJSON nodes (~65 B each on the ESP = ~30 KB at once, polled 4 times a second). The long
+// lists go in as ONE prebuilt text node each (cJSON_CreateRaw): the same JSON, ~130 nodes.
+template <typename V>
+cJSON* rgb_rows_raw(const V& v) {
+    std::string t;
+    t.reserve(v.size() * 14 + 2);
+    t += '[';
+    char b[24];
+    for (size_t i = 0; i < v.size(); ++i) {
+        std::snprintf(b, sizeof b, "%s[%u,%u,%u]", i ? "," : "", static_cast<unsigned>(v[i].r), static_cast<unsigned>(v[i].g),
+                      static_cast<unsigned>(v[i].b));
+        t += b;
+    }
+    t += ']';
+    return cJSON_CreateRaw(t.c_str());
+}
+void json_escape_into(std::string& out, const std::string& in) {
+    for (char c : in) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            out += ' ';
+        } else {
+            out += c;
+        }
+    }
 }
 }  // namespace
 
 std::string App::strip_settings_json(bool can_edit, int wled_led_count) {
     color_pipeline::Settings s;
+    bool preview = false;
+    color_pipeline::Settings saved;
     {
         std::lock_guard<std::mutex> lk(impl_->state_mu);
         s = impl_->strip;
+        preview = impl_->strip_preview;
+        if (preview) saved = impl_->strip_saved;
     }
     if (wled_led_count > 0 && s.led_count > wled_led_count) s.led_count = wled_led_count;
     cJSON* o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "available", true);
     cJSON_AddBoolToObject(o, "can_edit", can_edit);
+    cJSON_AddBoolToObject(o, "preview", preview);  // v0.51: white balance / brightness not saved yet
+    if (preview) {  // ... and what is saved (the page's Cancel after a reload)
+        cJSON* sv = cJSON_CreateObject();
+        cJSON_AddNumberToObject(sv, "wb_r", saved.wb_r);
+        cJSON_AddNumberToObject(sv, "wb_g", saved.wb_g);
+        cJSON_AddNumberToObject(sv, "wb_b", saved.wb_b);
+        cJSON_AddNumberToObject(sv, "brightness", saved.brightness);
+        cJSON_AddBoolToObject(sv, "cm_on", saved.cm_on);  // v0.52
+        cJSON* scm = cJSON_CreateArray();
+        for (double v : saved.cm) cJSON_AddItemToArray(scm, cJSON_CreateNumber(v));
+        cJSON_AddItemToObject(sv, "cm", scm);
+        cJSON_AddNumberToObject(sv, "trim_warm", saved.trim_warm);  // v0.55
+        cJSON_AddNumberToObject(sv, "trim_green", saved.trim_green);
+        cJSON_AddNumberToObject(sv, "saturation", saved.saturation);
+        cJSON_AddItemToObject(o, "saved", sv);
+    }
     cJSON_AddItemToObject(o, "settings", settings::to_json(s));
-    cJSON_AddItemToObject(o, "defaults", settings::to_json(color_pipeline::Settings{}));
+    cJSON_AddItemToObject(o, "defaults", settings::to_json(impl_->config.first_install_profile ? first_install_settings()
+                                                                                                 : color_pipeline::Settings{}));
     cJSON* limits = cJSON_CreateObject();
     cJSON_AddNumberToObject(limits, "current_budget_ma_max", color_pipeline::kMaxBudgetMa);
     // v0.37: led_count = the LEDs USED (the rest are kept dark); at most WLED's Length (all LEDs on the strip)
@@ -1009,17 +1595,120 @@ std::string App::strip_settings_json(bool can_edit, int wled_led_count) {
     return print_and_delete(o);
 }
 
-int App::post_strip_settings(const std::string& body, int wled_led_count, std::string* reply, StripConfig* applied) {
+int App::post_test_colour(const std::string& body, std::string* reply, TestColour* out) {
     cJSON* in = body.empty() ? nullptr : cJSON_Parse(body.c_str());
     if (!cJSON_IsObject(in)) {
         if (in) cJSON_Delete(in);
         if (reply) *reply = "{\"error\":\"invalid_json\"}";
         return 400;
     }
+    TestColour t;
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(in, "off"))) {
+        cJSON_Delete(in);
+        if (out) *out = t;
+        if (reply) *reply = "{\"ok\":true,\"off\":true}";
+        return 200;
+    }
+    auto whole = [&](const char* k, int lo, int hi, int dflt, bool need, bool* ok) {
+        cJSON* v = cJSON_GetObjectItemCaseSensitive(in, k);
+        if (!v) {
+            if (need) *ok = false;
+            return dflt;
+        }
+        if (!cJSON_IsNumber(v) || !std::isfinite(v->valuedouble) || v->valuedouble != std::floor(v->valuedouble) ||
+            v->valuedouble < lo || v->valuedouble > hi) {
+            *ok = false;
+            return dflt;
+        }
+        return (int)v->valuedouble;
+    };
+    bool rgb_ok = true, ms_ok = true;
+    const int r = whole("r", 0, 255, 0, true, &rgb_ok), g = whole("g", 0, 255, 0, true, &rgb_ok),
+              b = whole("b", 0, 255, 0, true, &rgb_ok);
+    const int ms = whole("ms", 500, 60000, 30000, false, &ms_ok);
+    cJSON_Delete(in);
+    if (!rgb_ok || !ms_ok) {
+        if (reply) *reply = rgb_ok ? "{\"error\":\"ms_500_60000\"}" : "{\"error\":\"rgb_0_255\"}";
+        return 422;
+    }
     color_pipeline::Settings s;
     {
         std::lock_guard<std::mutex> lk(impl_->state_mu);
         s = impl_->strip;
+    }
+    // the current budget holds for a test colour too: scale the whole colour down if needed
+    color_pipeline::RGB8 c{(uint8_t)r, (uint8_t)g, (uint8_t)b};
+    const int n = std::max(1, s.led_count);
+    const double budget = color_pipeline::effective_budget_ma(s);  // the port limit minus the board's share
+    const double idle = s.idle_ma_per_led * n, col = color_pipeline::led_colour_ma(c, s) * n;
+    bool scaled = false;
+    if (col > 0.0 && idle + col > budget) {
+        const double f = std::max(0.0, (budget - idle) / col);
+        c = {(uint8_t)std::floor(r * f), (uint8_t)std::floor(g * f), (uint8_t)std::floor(b * f)};
+        scaled = true;
+    }
+    t.on = true;
+    t.r = c.r;
+    t.g = c.g;
+    t.b = c.b;
+    t.ms = ms;
+    if (out) *out = t;
+    if (reply) {
+        char buf[120];
+        snprintf(buf, sizeof buf, "{\"ok\":true,\"rgb\":[%d,%d,%d],\"scaled\":%s,\"ms\":%d}", c.r, c.g, c.b,
+                 scaled ? "true" : "false", ms);
+        *reply = buf;
+    }
+    return 200;
+}
+
+int App::post_strip_settings(const std::string& body, int wled_led_count, std::string* reply, StripConfig* applied,
+                             bool* previewed) {
+    cJSON* in = body.empty() ? nullptr : cJSON_Parse(body.c_str());
+    if (!cJSON_IsObject(in)) {
+        if (in) cJSON_Delete(in);
+        if (reply) *reply = "{\"error\":\"invalid_json\"}";
+        return 400;
+    }
+    // v0.51: "preview": true = the eye fine-tune sliders. Only the white balance and the
+    // brightness, applied at once but NOT saved (no NVS write while a slider moves); a normal
+    // POST (Save, or Cancel with the old values) saves and ends the preview.
+    // v0.52: also the calibration's colour matrix (cm_on: bool, cm: 9 numbers), for the companion's
+    // closed loop.
+    const bool preview = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(in, "preview"));
+    if (preview) {
+        bool ok = true;
+        for (cJSON* it = in->child; it; it = it->next) {
+            const std::string k = it->string ? it->string : "";
+            if (k == "cm_on") ok = ok && cJSON_IsBool(it);
+            else if (k == "cm") ok = ok && cJSON_IsArray(it) && cJSON_GetArraySize(it) == 9;
+            else if (k != "preview" && k != "wb_r" && k != "wb_g" && k != "wb_b" && k != "brightness" &&
+                     k != "trim_warm" && k != "trim_green" && k != "saturation")  // v0.55: the eye trim too
+                ok = false;
+            else if (k != "preview" && !cJSON_IsNumber(it)) ok = false;
+        }
+        if (!ok) {
+            cJSON_Delete(in);
+            if (reply) *reply = "{\"error\":\"preview_wb_only\"}";
+            return 422;
+        }
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(in, "preview");
+    color_pipeline::Settings s;
+    {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        s = impl_->strip;
+        if (!preview && impl_->strip_preview) {  // a preview never gets saved by another change
+            s.wb_r = impl_->strip_saved.wb_r;
+            s.wb_g = impl_->strip_saved.wb_g;
+            s.wb_b = impl_->strip_saved.wb_b;
+            s.brightness = impl_->strip_saved.brightness;
+            s.cm_on = impl_->strip_saved.cm_on;  // v0.52
+            s.cm = impl_->strip_saved.cm;
+            s.trim_warm = impl_->strip_saved.trim_warm;  // v0.55
+            s.trim_green = impl_->strip_saved.trim_green;
+            s.saturation = impl_->strip_saved.saturation;
+        }
     }
     settings::merge_json(s, in);  // partial, clamped: the Linux page's older route
     cJSON_Delete(in);
@@ -1027,7 +1716,20 @@ int App::post_strip_settings(const std::string& body, int wled_led_count, std::s
     settings::sanitize(s);
     {
         std::lock_guard<std::mutex> lk(impl_->state_mu);
+        if (preview && !impl_->strip_preview) impl_->strip_saved = impl_->strip;  // the first slider move
         impl_->strip = s;
+        impl_->strip_preview = preview;
+    }
+    if (previewed) *previewed = preview;
+    if (preview) {
+        if (reply) {
+            char b[280];
+            snprintf(b, sizeof b, "{\"preview\":true,\"wb_r\":%.3f,\"wb_g\":%.3f,\"wb_b\":%.3f,\"brightness\":%.3f,\"cm_on\":%s,"
+                     "\"trim_warm\":%.3f,\"trim_green\":%.3f,\"saturation\":%.3f}",
+                     s.wb_r, s.wb_g, s.wb_b, s.brightness, s.cm_on ? "true" : "false", s.trim_warm, s.trim_green, s.saturation);
+            *reply = b;
+        }
+        return 200;
     }
     impl_->save_strip(s);
     AMBI_LOG("[app] strip settings from the page: leds=%d budget=%.0f mA mA/LED=%.1f pe=%.2f rise=%.0f ms\n",
@@ -1083,11 +1785,186 @@ cJSON* wb_slot_read(const Platform& p, int i) {  // the stored object, or nullpt
     }
     return s;
 }
+
+// v0.55: does the stored slot hold what plays now? (an older slot: no profile -> only its colour part)
+bool slot_matches(cJSON* slot, const color_pipeline::Settings& s) {
+    auto num = [&](const char* k, double now, double dflt, double tol) {
+        cJSON* v = cJSON_GetObjectItemCaseSensitive(slot, k);
+        const double want = cJSON_IsNumber(v) ? v->valuedouble : dflt;
+        return std::fabs(want - now) <= tol;
+    };
+    cJSON* wb = cJSON_GetObjectItemCaseSensitive(slot, "wb");
+    if (std::fabs(cJSON_GetArrayItem(wb, 0)->valuedouble - s.wb_r) > 1e-3 ||
+        std::fabs(cJSON_GetArrayItem(wb, 1)->valuedouble - s.wb_g) > 1e-3 ||
+        std::fabs(cJSON_GetArrayItem(wb, 2)->valuedouble - s.wb_b) > 1e-3)
+        return false;
+    if (cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(slot, "keep_pure")) == s.wb_keep_pure) return false;
+    cJSON* cm = cJSON_GetObjectItemCaseSensitive(slot, "cm");
+    const bool has_cm = cJSON_IsArray(cm) && cJSON_GetArraySize(cm) == 9;
+    const bool cm_on = has_cm && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(slot, "cm_on"));
+    if (cm_on != s.cm_on) return false;
+    if (cm_on)
+        for (int i = 0; i < 9; ++i)
+            if (std::fabs(cJSON_GetArrayItem(cm, i)->valuedouble - s.cm[i]) > 1e-3) return false;
+    cJSON* b = cJSON_GetObjectItemCaseSensitive(slot, "brightness");
+    if (cJSON_IsNumber(b) && std::fabs(b->valuedouble - s.brightness) > 1e-3) return false;
+    // v0.68: the internal-colour part of the profile (an older slot = before it: off, gain 1)
+    auto flag = [&](const char* k, bool now) {
+        cJSON* v = cJSON_GetObjectItemCaseSensitive(slot, k);
+        return (cJSON_IsBool(v) ? cJSON_IsTrue(v) : false) == now;
+    };
+    return num("trim_warm", s.trim_warm, 0.0, 1e-3) && num("trim_green", s.trim_green, 0.0, 1e-3) &&
+           num("saturation", s.saturation, 1.0, 1e-3) && flag("hue_internal", s.hue_internal) &&
+           flag("dark_white", s.dark_white) && num("internal_gain", s.internal_gain, 1.0, 1e-3) &&
+           (!cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(slot, "hue_fix")) || flag("hue_fix", s.hue_fix)) &&
+           [&] {  // v0.69: the table (a slot without one = the default table)
+               cJSON* ht = cJSON_GetObjectItemCaseSensitive(slot, "hue_table");
+               const color_pipeline::Settings d;
+               for (int i = 0; i < 36; ++i) {
+                   const double want = cJSON_IsArray(ht) && cJSON_GetArraySize(ht) == 36
+                                           ? cJSON_GetArrayItem(ht, i)->valuedouble : d.hue_table[i];
+                   if (std::fabs(want - s.hue_table[i]) > 1e-3) return false;
+               }
+               return true;
+           }();
+}
 }  // namespace
+
+int App::active_slot() const {
+    if (!impl_->platform.load) return 0;
+    const std::string t = impl_->platform.load("wb_active");
+    const int n = t.empty() ? 0 : std::atoi(t.c_str());
+    return n >= 1 && n <= 3 ? n : 0;
+}
+
+void App::set_active_slot(int n) {
+    if (impl_->platform.save) impl_->platform.save("wb_active", n >= 1 && n <= 3 ? std::to_string(n).c_str() : "");
+}
+
+// ---- v0.55: the companion's mailbox (user: «βαριέμαι να σηκώνομαι να πιάνω το κινητό») ----------------
+std::string App::companion_json(const std::string& result_info) {
+    std::lock_guard<std::mutex> lk(impl_->mail_mu);
+    const Impl::Mailbox& m = impl_->mail;
+    const double now = mono_s();
+    std::string o = "{\"available\":true,\"seq\":" + std::to_string(m.seq) + ",\"cmd\":\"" + m.cmd + "\"";
+    char b[64];
+    snprintf(b, sizeof b, ",\"cmd_age_s\":%.1f", m.cmd_t < 0 ? -1.0 : now - m.cmd_t);
+    o += b;
+    o += ",\"arg\":" + std::to_string(m.arg);
+    o += ",\"what\":\"" + m.what + "\"";
+    o += ",\"ack\":" + std::to_string(m.ack);
+    o += ",\"phone\":" + (m.phone.empty() ? std::string("null") : m.phone);
+    snprintf(b, sizeof b, ",\"phone_age_s\":%.1f", m.phone_t < 0 ? -1.0 : now - m.phone_t);
+    o += b;
+    o += ",\"result\":" + (result_info.empty() ? std::string("null") : result_info) + "}";
+    return o;
+}
+
+int App::post_companion(const std::string& body, std::string* reply) {
+    auto fail = [&](int code, const char* err) {
+        if (reply) *reply = std::string("{\"error\":\"") + err + "\"}";
+        return code;
+    };
+    if (body.size() > 1024) return fail(413, "too_big");
+    cJSON* in = cJSON_Parse(body.c_str());
+    if (!cJSON_IsObject(in)) {
+        if (in) cJSON_Delete(in);
+        return fail(400, "invalid_json");
+    }
+    cJSON* jc = cJSON_GetObjectItemCaseSensitive(in, "cmd");
+    cJSON* js = cJSON_GetObjectItemCaseSensitive(in, "status");
+    cJSON* ja = cJSON_GetObjectItemCaseSensitive(in, "ack");
+    cJSON* jsl = cJSON_GetObjectItemCaseSensitive(in, "slot");
+    cJSON* jw = cJSON_GetObjectItemCaseSensitive(in, "what");
+    std::string cmd, status, what;
+    int arg = 0;
+    if (jc) {
+        cmd = cJSON_IsString(jc) ? jc->valuestring : "";
+        // v0.60: also the correction from the run: try it on the strip, back, keep it in a slot
+        if (cmd != "lock" && cmd != "start" && cmd != "stop" && cmd != "cancel" && cmd != "try" && cmd != "untry" &&
+            cmd != "keep" && cmd != "cast") {
+            cJSON_Delete(in);
+            return fail(422, "cmd_lock_start_stop_cancel_try_untry_keep_cast");
+        }
+        // v0.61: «cast» needs what to show on the TV; «start» may say quick / full (one word from a fixed list)
+        if (jw) {
+            static const char* const kWhat[] = {"quick", "full", "white", "red", "yellow", "green", "blue", "grey50",
+                                                "cyan", "magenta", "orange", "skin", "purple", "black", "fades"};
+            what = cJSON_IsString(jw) ? jw->valuestring : "";
+            bool known = false;
+            for (const char* k : kWhat) known = known || what == k;
+            if (!known || (cmd == "start" && what != "quick" && what != "full") || (cmd == "cast" && (what == "quick" || what == "full"))) {
+                cJSON_Delete(in);
+                return fail(422, "what");
+            }
+        }
+        if (cmd == "cast" && what.empty()) {
+            cJSON_Delete(in);
+            return fail(422, "what");
+        }
+        if (cmd == "keep") {
+            if (!cJSON_IsNumber(jsl) || jsl->valueint < 1 || jsl->valueint > 3) {
+                cJSON_Delete(in);
+                return fail(422, "slot_1_3");
+            }
+            arg = jsl->valueint;
+        }
+    }
+    if (js) {
+        if (!cJSON_IsObject(js)) {
+            cJSON_Delete(in);
+            return fail(422, "status_object");
+        }
+        status = print_and_delete(cJSON_Duplicate(js, 1));
+        if (status.size() > 800) {  // v0.60: + placement, room light, fit (was 600)
+            cJSON_Delete(in);
+            return fail(422, "status_800");
+        }
+    }
+    if (ja && !cJSON_IsNumber(ja)) {
+        cJSON_Delete(in);
+        return fail(422, "ack_number");
+    }
+    const unsigned ack = ja ? static_cast<unsigned>(std::max(0.0, ja->valuedouble)) : 0;
+    const bool has_ack = ja != nullptr;
+    cJSON_Delete(in);
+    if (cmd.empty() && status.empty() && !has_ack) return fail(422, "cmd_or_status");
+    {
+        std::lock_guard<std::mutex> lk(impl_->mail_mu);
+        Impl::Mailbox& m = impl_->mail;
+        if (!cmd.empty()) {
+            m.seq++;
+            m.cmd = cmd;
+            m.arg = arg;
+            m.what = what;
+            m.cmd_t = mono_s();
+        }
+        if (!status.empty()) {
+            m.phone = status;
+            m.phone_t = mono_s();
+        }
+        if (has_ack) m.ack = std::min(ack, m.seq);
+    }
+    if (!cmd.empty()) impl_->add_log("companion: " + cmd);
+    if (reply) *reply = companion_json("");
+    return 200;
+}
 
 std::string App::wb_slots_json(bool can_edit) {
     cJSON* o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "can_edit", can_edit);
+    // v0.55: «Επαναφορά στη βαθμονόμηση» - the slot loaded (or saved from what is in force) last is the
+    // reference; "modified" = what plays now differs from it (eye trim, brightness, a preview, ...)
+    const int active = active_slot();
+    cJSON_AddNumberToObject(o, "active", active);
+    color_pipeline::Settings now;
+    bool preview = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        now = impl_->strip;
+        preview = impl_->strip_preview;
+    }
+    cJSON_AddBoolToObject(o, "preview", preview);
     cJSON* arr = cJSON_AddArrayToObject(o, "slots");
     for (int i = 0; i < 3; ++i) {
         cJSON* s = wb_slot_read(impl_->platform, i);
@@ -1095,11 +1972,29 @@ std::string App::wb_slots_json(bool can_edit) {
         cJSON_AddNumberToObject(out, "n", i + 1);
         if (!s) {
             cJSON_AddBoolToObject(out, "empty", true);
+            if (i + 1 == active) cJSON_DeleteItemFromObject(o, "active"), cJSON_AddNumberToObject(o, "active", 0);
         } else {
+            // v0.55: the colour profile around it (an older slot has none: shown as null)
+            for (const char* k : {"brightness", "trim_warm", "trim_green", "saturation", "internal_gain"}) {
+                cJSON* v = cJSON_GetObjectItemCaseSensitive(s, k);
+                if (cJSON_IsNumber(v)) cJSON_AddNumberToObject(out, k, v->valuedouble);
+                else cJSON_AddNullToObject(out, k);
+            }
+            for (const char* k : {"hue_internal", "dark_white", "hue_fix"}) {  // v0.68: null = an older slot (off)
+                cJSON* v = cJSON_GetObjectItemCaseSensitive(s, k);
+                if (cJSON_IsBool(v)) cJSON_AddBoolToObject(out, k, cJSON_IsTrue(v));
+                else cJSON_AddNullToObject(out, k);
+            }
+            if (i + 1 == active) cJSON_AddBoolToObject(o, "modified", preview || !slot_matches(s, now));
             cJSON* nm = cJSON_GetObjectItemCaseSensitive(s, "name");
             cJSON_AddStringToObject(out, "name", cJSON_IsString(nm) ? nm->valuestring : "");
             cJSON_AddItemToObject(out, "wb", cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(s, "wb"), 1));
             cJSON_AddBoolToObject(out, "keep_pure", !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(s, "keep_pure")));
+            // v0.53: a slot can carry the calibration's colour matrix too
+            cJSON* cm = cJSON_GetObjectItemCaseSensitive(s, "cm");
+            const bool has_cm = cJSON_IsArray(cm) && cJSON_GetArraySize(cm) == 9;
+            cJSON_AddBoolToObject(out, "cm_on", has_cm && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(s, "cm_on")));
+            if (has_cm) cJSON_AddItemToObject(out, "cm", cJSON_Duplicate(cm, 1));
             cJSON_Delete(s);
         }
         cJSON_AddItemToArray(arr, out);
@@ -1122,10 +2017,19 @@ int App::post_wb_slot(const std::string& body, int wled_led_count, std::string* 
     cJSON* jn = cJSON_GetObjectItemCaseSensitive(in, "slot");
     cJSON* ja = cJSON_GetObjectItemCaseSensitive(in, "action");
     cJSON* jm = cJSON_GetObjectItemCaseSensitive(in, "name");
-    const int n = cJSON_IsNumber(jn) ? jn->valueint : 0;
+    int n = cJSON_IsNumber(jn) ? jn->valueint : 0;
     const std::string act = cJSON_IsString(ja) ? ja->valuestring : "";
     std::string name = cJSON_IsString(jm) ? jm->valuestring : "";
+    // v0.53: save may carry the values to store ({"wb_r","wb_g","wb_b","wb_keep_pure","cm_on","cm"}, missing =
+    // as in force now) - the companion stores a correction it only previewed; copy takes slot «from» as it is
+    cJSON* jv = cJSON_GetObjectItemCaseSensitive(in, "values");
+    cJSON* jf = cJSON_GetObjectItemCaseSensitive(in, "from");
+    const bool has_values = jv != nullptr;
+    const bool values_ok = !has_values || (cJSON_IsObject(jv) && settings::validate_json(jv).empty());
+    std::string values = has_values && cJSON_IsObject(jv) ? print_and_delete(cJSON_Duplicate(jv, 1)) : "";
+    const int from = cJSON_IsNumber(jf) ? jf->valueint : 0;
     cJSON_Delete(in);
+    if (act == "reset") n = 1;  // v0.55: the slot comes from the reference (below)
     if (n < 1 || n > 3) return fail(422, "slot_1_3");
     if (!impl_->platform.load || !impl_->platform.save) return fail(503, "no_storage");
     const char* key = kWbSlotKeys[n - 1];
@@ -1139,23 +2043,47 @@ int App::post_wb_slot(const std::string& body, int wled_led_count, std::string* 
             if (name.empty()) name = "Slot " + std::to_string(n);
         }
         if (!wb_slot_name_ok(name)) return fail(422, "name_1_24_plain");
+        if (!values_ok) return fail(422, "values");
         color_pipeline::Settings s;
         {
             std::lock_guard<std::mutex> lk(impl_->state_mu);
             s = impl_->strip;
+        }
+        if (!values.empty()) {
+            cJSON* v = cJSON_Parse(values.c_str());
+            settings::merge_json(s, v);  // clamped like any change
+            if (v) cJSON_Delete(v);
         }
         cJSON* o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "name", name.c_str());
         const double wb[3] = {s.wb_r, s.wb_g, s.wb_b};
         cJSON_AddItemToObject(o, "wb", cJSON_CreateDoubleArray(wb, 3));
         cJSON_AddBoolToObject(o, "keep_pure", s.wb_keep_pure);
+        cJSON_AddBoolToObject(o, "cm_on", s.cm_on);  // v0.53
+        cJSON_AddItemToObject(o, "cm", cJSON_CreateDoubleArray(s.cm.data(), 9));
+        cJSON_AddNumberToObject(o, "brightness", s.brightness);  // v0.55: the whole colour profile
+        cJSON_AddNumberToObject(o, "trim_warm", s.trim_warm);
+        cJSON_AddNumberToObject(o, "trim_green", s.trim_green);
+        cJSON_AddNumberToObject(o, "saturation", s.saturation);
+        // v0.68 (user 2026-11-29: «θέσεις που δε ξέρω αν αποθηκεύονται σωστά με τα καινούρια δεδομένα»): the
+        // internal colours are part of the profile - a slot tuned with them is only right with them
+        cJSON_AddBoolToObject(o, "hue_internal", s.hue_internal);
+        cJSON_AddNumberToObject(o, "internal_gain", s.internal_gain);
+        cJSON_AddBoolToObject(o, "dark_white", s.dark_white);
+        cJSON_AddBoolToObject(o, "hue_fix", s.hue_fix);
+        cJSON_AddItemToObject(o, "hue_table", cJSON_CreateDoubleArray(s.hue_table.data(), 36));  // v0.69
         char* t = cJSON_PrintUnformatted(o);
         cJSON_Delete(o);
         const bool ok = t && impl_->platform.save(key, t);
         if (t) cJSON_free(t);
         if (!ok) return fail(500, "save_failed");
+        if (values.empty()) set_active_slot(n);  // what plays now is in this slot: the new reference
         AMBI_LOG("[app] white balance -> slot %d\n", n);
-    } else if (act == "load") {
+    } else if (act == "load" || act == "reset") {
+        if (act == "reset") {  // v0.55: back to the reference slot, exactly
+            n = active_slot();
+            if (n < 1) return fail(409, "no_reference");
+        }
         cJSON* s = wb_slot_read(impl_->platform, n - 1);
         if (!s) return fail(422, "slot_empty");
         cJSON* wb = cJSON_GetObjectItemCaseSensitive(s, "wb");
@@ -1164,6 +2092,37 @@ int App::post_wb_slot(const std::string& body, int wled_led_count, std::string* 
         cJSON_AddNumberToObject(b, "wb_g", cJSON_GetArrayItem(wb, 1)->valuedouble);
         cJSON_AddNumberToObject(b, "wb_b", cJSON_GetArrayItem(wb, 2)->valuedouble);
         cJSON_AddBoolToObject(b, "wb_keep_pure", !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(s, "keep_pure")));
+        // v0.53: the slot's colour matrix (an older slot = without one: cm_on false)
+        cJSON* cm = cJSON_GetObjectItemCaseSensitive(s, "cm");
+        const bool has_cm = cJSON_IsArray(cm) && cJSON_GetArraySize(cm) == 9;
+        cJSON_AddBoolToObject(b, "cm_on", has_cm && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(s, "cm_on")));
+        if (has_cm) cJSON_AddItemToObject(b, "cm", cJSON_Duplicate(cm, 1));
+        // v0.55: the profile; an older slot: the eye trim / saturation off, the brightness as it is
+        for (const char* k : {"brightness", "trim_warm", "trim_green", "saturation"}) {
+            cJSON* v = cJSON_GetObjectItemCaseSensitive(s, k);
+            if (cJSON_IsNumber(v)) cJSON_AddNumberToObject(b, k, v->valuedouble);
+            else if (k[0] == 't') cJSON_AddNumberToObject(b, k, 0.0);
+            else if (k[0] == 's') cJSON_AddNumberToObject(b, k, 1.0);
+        }
+        // v0.68: an older slot was made without the internal colours: load it that way (off, gain 1)
+        {
+            cJSON* v = cJSON_GetObjectItemCaseSensitive(s, "hue_internal");
+            cJSON_AddBoolToObject(b, "hue_internal", cJSON_IsTrue(v));
+            v = cJSON_GetObjectItemCaseSensitive(s, "dark_white");
+            cJSON_AddBoolToObject(b, "dark_white", cJSON_IsTrue(v));
+            v = cJSON_GetObjectItemCaseSensitive(s, "hue_fix");
+            cJSON_AddBoolToObject(b, "hue_fix", cJSON_IsTrue(v));
+            v = cJSON_GetObjectItemCaseSensitive(s, "internal_gain");
+            cJSON_AddNumberToObject(b, "internal_gain", cJSON_IsNumber(v) ? v->valuedouble : 1.0);
+            // v0.69: the slot's table, or the default one (a v0.68 slot was made with it)
+            v = cJSON_GetObjectItemCaseSensitive(s, "hue_table");
+            if (cJSON_IsArray(v) && cJSON_GetArraySize(v) == 36) {
+                cJSON_AddItemToObject(b, "hue_table", cJSON_Duplicate(v, 1));
+            } else {
+                const color_pipeline::Settings d;
+                cJSON_AddItemToObject(b, "hue_table", cJSON_CreateDoubleArray(d.hue_table.data(), 36));
+            }
+        }
         cJSON_Delete(s);
         const std::string sb = print_and_delete(b);
         std::string r;
@@ -1173,11 +2132,20 @@ int App::post_wb_slot(const std::string& body, int wled_led_count, std::string* 
             return code;
         }
         if (strip_changed) *strip_changed = true;
+        set_active_slot(n);
         AMBI_LOG("[app] white balance <- slot %d\n", n);
     } else if (act == "clear") {
         if (!impl_->platform.save(key, "")) return fail(500, "save_failed");
+        if (active_slot() == n) set_active_slot(0);
+    } else if (act == "copy") {  // v0.53: slot «from» -> this slot, name and all
+        if (from < 1 || from > 3 || from == n) return fail(422, "from_1_3");
+        cJSON* src = wb_slot_read(impl_->platform, from - 1);
+        if (!src) return fail(422, "slot_empty");
+        const std::string t = print_and_delete(src);
+        if (!impl_->platform.save(key, t.c_str())) return fail(500, "save_failed");
+        AMBI_LOG("[app] slot %d -> slot %d\n", from, n);
     } else {
-        return fail(422, "action_save_load_clear");
+        return fail(422, "action_save_load_clear_copy_reset");
     }
     if (reply) *reply = wb_slots_json(true);
     return 200;
@@ -1216,11 +2184,24 @@ std::string App::page_state_json(const PageInfo& info) {
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "schema", "ambilight-monitor/1");
     cJSON_AddBoolToObject(root, "demo", demo_now);
+    {  // v0.76: the boot intro: seconds into it (negative = waiting for the TV's colours), absent = not playing
+        const double it = intro_time();
+        if (it != kIntroOff) {
+            cJSON* io = cJSON_CreateObject();
+            cJSON_AddNumberToObject(io, "t", std::round(it * 10.0) / 10.0);
+            {  // v0.78: "white" = the power-on white before / after the colours; v0.80: the user's length
+                std::lock_guard<std::mutex> lk(impl_->state_mu);
+                cJSON_AddNumberToObject(io, "length", impl_->intro_len);
+                cJSON_AddBoolToObject(io, "white", impl_->intro_white);
+            }
+            cJSON_AddItemToObject(root, "intro", io);
+        }
+    }
     cJSON_AddStringToObject(root, "platform", "esp32");
     // v0.37: JointSpace (the TV's own sides) when it is live
     std::vector<jointspace::Zone> jl, jt, jr;
     std::string js_status, js_error;
-    double js_age = -1.0, js_fps = 0.0, cw = 0.0;
+    double js_age = -1.0, js_fps = 0.0, cw = 0.0, cfresh = 1.0;
     {
         std::lock_guard<std::mutex> lk(impl_->state_mu);
         js_status = impl_->js_status;
@@ -1229,6 +2210,7 @@ std::string App::page_state_json(const PageInfo& info) {
         while (!impl_->js_times.empty() && now - impl_->js_times.front() > 5.0) impl_->js_times.pop_front();
         js_fps = impl_->js_times.size() / 5.0;
         cw = impl_->corner_weight;
+        cfresh = impl_->corner_fresh_now;  // v0.61
         if (js_status == "live" && js_age >= 0 && js_age <= Impl::kJsMaxAgeS) {
             jl = impl_->js_left;
             jt = impl_->js_top;
@@ -1237,11 +2219,7 @@ std::string App::page_state_json(const PageInfo& info) {
             js_status = "stale";
         }
     }
-    auto zones = [](const std::vector<jointspace::Zone>& v) {
-        cJSON* a = cJSON_CreateArray();
-        for (const auto& z : v) cJSON_AddItemToArray(a, rgb_array(z.r, z.g, z.b));
-        return a;
-    };
+    auto zones = [](const std::vector<jointspace::Zone>& v) { return rgb_rows_raw(v); };  // v0.72
     cJSON* topo = cJSON_CreateObject();
     cJSON_AddNumberToObject(topo, "layers", 1);
     cJSON_AddNumberToObject(topo, "left", static_cast<double>(jl.size()));
@@ -1257,46 +2235,78 @@ std::string App::page_state_json(const PageInfo& info) {
 
     // the Hue lamps: the last frame as received (only while it is live)
     const double age_s = last_frame >= 0 ? now - last_frame : -1.0;
+    // v0.70: each lamp also «as the TV inside» (after hue_internal + the per-hue table, gain 1 = the JointSpace scale)
+    bool map_fix = false;
+    std::array<double, 36> map_table{};
+    {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        map_fix = impl_->strip.hue_fix;
+        map_table = impl_->strip.hue_table;
+    }
+    // v0.72: each lamp as one prebuilt text node (was ~20 cJSON nodes a lamp); lamps also while the strip
+    // follows the TV's single lamp commands
+    const bool lamps_now = st.live || st.rest;
     cJSON* bottom = cJSON_CreateArray();
     for (int i = 0; i < nlamps; ++i) {
         const huestream::Channel& ch = channels[static_cast<size_t>(i)];
-        cJSON* lo = cJSON_CreateObject();
-        cJSON_AddStringToObject(lo, "id", std::to_string(i + 1).c_str());
         const std::string name = i < static_cast<int>(impl_->lamp_names.size()) ? impl_->lamp_names[static_cast<size_t>(i)]
                                                                                 : "Lamp " + std::to_string(i + 1);
-        cJSON_AddStringToObject(lo, "name", name.c_str());
-        if (st.live) {
+        std::string t;
+        t.reserve(200);
+        t += "{\"id\":\"" + std::to_string(i + 1) + "\",\"name\":\"";
+        json_escape_into(t, name);
+        t += '"';
+        char b[96];
+        if (lamps_now) {
             color_pipeline::RGB8 rgb;
             if (colorspace == 1) {
                 const double x = ch.a / 65535.0, y = ch.b / 65535.0, bri = ch.c / 65535.0 * 254.0;
                 rgb = color_pipeline::xy_bri_to_rgb(x, y, bri);
-                cJSON* xy = cJSON_CreateArray();
-                cJSON_AddItemToArray(xy, cJSON_CreateNumber(x));
-                cJSON_AddItemToArray(xy, cJSON_CreateNumber(y));
-                cJSON_AddItemToObject(lo, "xy", xy);
-                cJSON_AddNumberToObject(lo, "bri8", ch.c / 257.0);
+                const color_pipeline::RGB8 in = color_pipeline::hue_to_internal(
+                    color_pipeline::srgb_to_led(rgb), ch.c / 65535.0, 1.0, map_fix ? map_table.data() : nullptr);
+                std::snprintf(b, sizeof b, ",\"internal\":[%u,%u,%u],\"xy\":[%.5f,%.5f],\"bri8\":%.3f", in.r, in.g, in.b, x, y,
+                              ch.c / 257.0);
+                t += b;
             } else {
                 rgb = {color_pipeline::rgb16_to_8(ch.a), color_pipeline::rgb16_to_8(ch.b), color_pipeline::rgb16_to_8(ch.c)};
-                cJSON_AddNullToObject(lo, "xy");
-                cJSON_AddNullToObject(lo, "bri8");
+                t += ",\"xy\":null,\"bri8\":null";
             }
-            cJSON_AddItemToObject(lo, "rgb", rgb_array(rgb.r, rgb.g, rgb.b));
-            cJSON* raw = cJSON_CreateArray();
-            cJSON_AddItemToArray(raw, cJSON_CreateNumber(ch.a));
-            cJSON_AddItemToArray(raw, cJSON_CreateNumber(ch.b));
-            cJSON_AddItemToArray(raw, cJSON_CreateNumber(ch.c));
-            cJSON_AddItemToObject(lo, "raw16", raw);
-            cJSON_AddNumberToObject(lo, "age_ms", age_s < 0 ? 0.0 : age_s * 1000.0);
+            std::snprintf(b, sizeof b, ",\"rgb\":[%u,%u,%u],\"raw16\":[%u,%u,%u],\"age_ms\":%.1f}", rgb.r, rgb.g, rgb.b,
+                          static_cast<unsigned>(ch.a), static_cast<unsigned>(ch.b), static_cast<unsigned>(ch.c),
+                          age_s < 0 ? 0.0 : age_s * 1000.0);
+            t += b;
         } else {
-            cJSON_AddNullToObject(lo, "rgb");
-            cJSON_AddNullToObject(lo, "xy");
-            cJSON_AddNullToObject(lo, "bri8");
-            cJSON_AddNullToObject(lo, "raw16");
-            cJSON_AddNullToObject(lo, "age_ms");
+            t += ",\"rgb\":null,\"xy\":null,\"bri8\":null,\"raw16\":null,\"age_ms\":null}";
         }
-        cJSON_AddItemToArray(bottom, lo);
+        cJSON_AddItemToArray(bottom, cJSON_CreateRaw(t.c_str()));
     }
     cJSON_AddItemToObject(root, "bottom", bottom);
+    // v0.65: the corner lamps against the TV's own bottom zones of the sides (the page shows it smoothed)
+    if (st.live && colorspace == 1 && nlamps >= 5 && !jl.empty() && !jr.empty() &&
+        static_cast<int>(channels.size()) >= nlamps) {
+        cJSON* match = cJSON_CreateObject();
+        bool hue_fix = false;  // v0.68: the match line uses the same per-hue table as the strip
+        std::array<double, 36> table{};
+        {
+            std::lock_guard<std::mutex> lk(impl_->state_mu);
+            hue_fix = impl_->strip.hue_fix;
+            table = impl_->strip.hue_table;
+        }
+        auto one = [&](const char* key, const huestream::Channel& ch, const jointspace::Zone& z) {
+            double d = 0.0, lvl = 0.0;
+            if (color_pipeline::side_match(ch.a, ch.b, ch.c, {z.r, z.g, z.b}, d, lvl, hue_fix ? table.data() : nullptr)) {
+                cJSON* m = cJSON_CreateObject();
+                cJSON_AddNumberToObject(m, "d", std::round(d * 1000) / 1000);
+                cJSON_AddNumberToObject(m, "lvl", std::round(lvl * 100) / 100);
+                cJSON_AddItemToObject(match, key, m);
+            } else {
+                cJSON_AddNullToObject(match, key);
+            }
+        };
+        one("left", channels[0], jl.front());
+        one("right", channels[static_cast<size_t>(nlamps - 1)], jr.back());
+        cJSON_AddItemToObject(root, "match", match);
+    }
 
     cJSON* sources = cJSON_CreateObject();
     cJSON* js = cJSON_CreateObject();
@@ -1308,7 +2318,7 @@ std::string App::page_state_json(const PageInfo& info) {
     cJSON_AddNumberToObject(js, "fps", js_fps);
     cJSON_AddItemToObject(sources, "jointspace", js);
     cJSON* hue = cJSON_CreateObject();
-    const char* hue_status = demo_now ? "demo" : st.live ? "live" : !st.stream_active ? "inactive" : last_frame < 0 ? "waiting" : "stale";
+    const char* hue_status = demo_now ? "demo" : st.live ? "live" : st.rest ? "rest" : !st.stream_active ? "inactive" : last_frame < 0 ? "waiting" : "stale";
     cJSON_AddStringToObject(hue, "status", hue_status);
     if (age_s >= 0) cJSON_AddNumberToObject(hue, "age_ms", age_s * 1000.0);
     else cJSON_AddNullToObject(hue, "age_ms");
@@ -1357,12 +2367,7 @@ std::string App::page_state_json(const PageInfo& info) {
     const bool show_demo = demo_now && !info.demo_leds.empty();
     cJSON_AddBoolToObject(output, "available", show_tv || show_demo);
     if (show_tv || show_demo) {
-        cJSON* arr = cJSON_CreateArray();
-        if (show_tv)
-            for (const auto& c : leds) cJSON_AddItemToArray(arr, rgb_array(c.r, c.g, c.b));
-        else
-            for (const auto& c : info.demo_leds) cJSON_AddItemToArray(arr, rgb_array(c.r, c.g, c.b));
-        cJSON_AddItemToObject(output, "leds", arr);
+        cJSON_AddItemToObject(output, "leds", show_tv ? rgb_rows_raw(leds) : rgb_rows_raw(info.demo_leds));  // v0.72: one text node
     } else {
         cJSON_AddNullToObject(output, "leds");
     }
@@ -1402,8 +2407,10 @@ std::string App::page_state_json(const PageInfo& info) {
                             color_pipeline::edge_source_name(color_pipeline::edge_source_resolved(s, lc)));
     cJSON_AddStringToObject(lim, "edge_source_setting", color_pipeline::edge_source_name(s.edge_source));
     cJSON_AddNumberToObject(lim, "corner_weight", std::round(cw * 100) / 100);
+    cJSON_AddNumberToObject(lim, "corner_fresh", std::round(cfresh * 100) / 100);  // v0.61: age / scene-cut factor
     cJSON_AddStringToObject(lim, "output_phase", demo_now ? "live" : phase.c_str());
     cJSON_AddNumberToObject(lim, "wanted_ma", show_tv ? std::round(ri.wanted_ma) : 0.0);
+    cJSON_AddNumberToObject(lim, "black_lamps", show_tv ? ri.black_lamps : 0);  // v0.62: lamps on the TV's «black»
     cJSON_AddNumberToObject(lim, "target_ma", show_tv ? ma : 0.0);
     cJSON_AddItemToObject(output, "limit", lim);
     cJSON_AddNullToObject(output, "compare_pe0");
@@ -1480,7 +2487,10 @@ constexpr size_t kJsMinFree = 80000;   // to open a connection: free heap ...
 // ones), and after a low-heap moment the heap stayed fragmented (90-100 KB free, largest block
 // 41 KB): JointSpace never came back (v0.48 on the device, 2026-11-20).
 constexpr size_t kJsMinBlock = 20000;  // ... and the largest block
-constexpr size_t kJsDropFree = 22000;  // while connected: below this, close it (frees ~45 KB)
+// v0.57 (2026-11-25: 4 panics with JointSpace on, a Wi-Fi buffer could not be had at 19.7 KB free; min free 3.9-6.6 KB
+// within a minute of a boot with the page open): close it earlier, and also when no 12 KB block is left
+constexpr size_t kJsDropFree = 30000;  // while connected: below this, close it (frees ~45 KB)
+constexpr size_t kJsDropBlock = 12000;
 constexpr double kJsSettleS = 4.0;     // after the Hue stream starts (its DTLS handshake first)
 constexpr double kJsLowMemPauseS = 30.0;
 }  // namespace
@@ -1501,7 +2511,13 @@ void App::run_jointspace() {
         if (!m->platform.heap) return false;
         size_t f = 0, b = 0;
         m->platform.heap(&f, &b);
-        return f < kJsDropFree;
+        return f < kJsDropFree || b < kJsDropBlock;
+    };
+    auto heap_free = [m]() -> long {
+        if (!m->platform.heap) return -1;
+        size_t f = 0, b = 0;
+        m->platform.heap(&f, &b);
+        return static_cast<long>(f);
     };
     int failures = 0;
     std::string prev;
@@ -1511,6 +2527,9 @@ void App::run_jointspace() {
         m->js_error = error;
     };
     while (!m->stop) {
+        // v0.63: a failed allocation in this task (std::string / vector growth while the heap is tight) must
+        // not end in abort(): drop the connection, back off, count it as low memory
+        try {
         // v0.45: a pairing asked for from the page (one step at a time; polling pauses meanwhile)
         int cmd = 0;
         std::string pair_ip, pair_pin;
@@ -1644,12 +2663,17 @@ void App::run_jointspace() {
             jointspace::Sides sides;
             std::string err;
             const double t0 = mono_s();
+            const bool was_connected = connected;
+            const long free_before = was_connected ? -1 : heap_free();
             const bool ok = client.fetch(ip, user, pass, sides, err, 3000);
             connected = true;
             const double now = mono_s();
+            const long free_after = heap_free();
             if (ok) {
                 failures = 0;
                 std::lock_guard<std::mutex> lk(m->state_mu);
+                if (!was_connected && free_before >= 0 && free_after >= 0) m->js_cost = free_before - free_after;  // v0.57
+                m->js_free_live = free_after;
                 m->js_left = std::move(sides.left);
                 m->js_top = std::move(sides.top);
                 m->js_right = std::move(sides.right);
@@ -1680,6 +2704,18 @@ void App::run_jointspace() {
                 if (m->js_pair_cmd) break;  // v0.45: a pairing step waits: at once
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+            } catch (const std::bad_alloc&) {
+            client.reset();
+            connected = false;
+            lowmem_until = mono_s() + kJsLowMemPauseS;
+            {
+                std::lock_guard<std::mutex> lk(m->state_mu);
+                ++m->js_lowmem;
+            }
+            set_status("unavailable", "low_memory");
+            AMBI_LOG("[js] an allocation failed: JointSpace connection closed for %.0f s\n", kJsLowMemPauseS);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
         }
     }
 }

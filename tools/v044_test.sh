@@ -44,7 +44,7 @@ wait $SP
 curl -s -XPOST -d '{"on":false}' $H/ambi/api/capture > /dev/null
 check "capture off: no rows kept on the ESP" "[ \"\$(curl -s \"$H/ambi/api/capture?from=0\" | js 'd[\"on\"],len(d[\"rows\"])')\" = 'False 0' ]"
 P="$R/firmware/wled-usermod/AmbiBottom/ambi_page.html"
-check "page: diagnosis, capture, night fields, wear details folded; v0.47: wear panel in the side column after the current" "grep -q 'id=\"espDiagPanel\"' '$P' && grep -q 'id=\"espCapPanel\"' '$P' && grep -q 'id=\"devNightOn\"' '$P' && grep -q 'id=\"logMore\"' '$P' && python3 -c \"import sys;p=open('$P').read();a=p.index('<aside class=\\\"side-panel\\\">');w=p.index('id=\\\"stripLogPanel\\\"');sys.exit(0 if a<w<p.index('</aside>',a) and p.index('id=\\\"outMore\\\"')<w<p.index('id=\\\"espPanel\\\"') else 1)\""
+check "page: diagnosis, capture, night fields, wear details folded; v0.47: wear panel in the side column after the current" "grep -q 'id=\"espDiagPanel\"' '$P' && grep -q 'id=\"espCapPanel\"' '$P' && grep -q 'id=\"devNightOn\"' '$P' && grep -q 'id=\"logMore\"' '$P' && python3 -c \"import sys;p=open('$P').read();a=p.index('<aside class=\\\"side-panel\\\">');w=p.index('id=\\\"stripLogPanel\\\"');sys.exit(0 if a<w<p.index('</aside>',a) and p.index('id=\\\"outMore\\\"')<w<p.index('id=\\\"espPanel\\\"')<p.index('</aside>',a) else 1)\""
 
 kill $SIMPID 2>/dev/null; wait $SIMPID 2>/dev/null
 rm -rf "$D"

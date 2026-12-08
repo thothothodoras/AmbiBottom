@@ -43,6 +43,8 @@
 #include "ambi_page_gz.h"  // v0.37: the page (/ambi), made by tools/make_esp_page.py
 
 #include <mutex>
+#include <memory>
+#include <new>  // v0.55: sendJson
 
 // ---- v0.48: "black box" (user: restarts when entering the PIN; v0.47 on the device: heap_min 148 B,
 // bad_resets 5 -> 17). A record in RTC memory that survives a panic / watchdog reset: the last failed
@@ -82,7 +84,7 @@ static void IRAM_ATTR ambiAllocFailed(size_t size, uint32_t caps, const char* fn
 }
 
 #ifndef AMBIBOTTOM_VERSION
-#define AMBIBOTTOM_VERSION "v0.50-beta"
+#define AMBIBOTTOM_VERSION "v0.80-beta"
 #endif
 #ifndef USERMOD_ID_AMBIBOTTOM
 #define USERMOD_ID_AMBIBOTTOM 0xAB  // not an id WLED has given out; only used for the pin owner tag
@@ -109,6 +111,13 @@ private:
   bool enabled = true;
   int8_t linkPin = AMBIBOTTOM_LINK_PIN;      // pairing ("link") button, active low
   static constexpr uint32_t kPageHeapFloor = 24000;  // v0.48: page API answers 503 below this
+  static constexpr uint32_t kPageBlockFloor = 16000;
+  static inline char calibFirst = 0, calibLast = 0;  // v0.55: the uploaded result's first / last byte
+  static inline size_t calibBytes = 0;
+  // v0.61: the last camera thumbnail from the phone (RAM; dropped after 60 s without a new one)
+  struct CamBuf { size_t len, cap; uint8_t data[1]; };  // a request body in one malloc (data[cap] + 1 spare byte)
+  static inline std::shared_ptr<CamBuf> camJpeg;
+  static inline unsigned long camAt = 0;  // v0.55: ... or when no block this big is left
   int8_t statusPin = AMBIBOTTOM_STATUS_PIN;  // one WS2812 for the state, -1 = none
 
   uint8_t lamps = 3;                         // 3 or 5 virtual lamps
@@ -121,13 +130,26 @@ private:
   // v0.33: each colour channel's draw in % of a third of white (100 / 100 / 100 = as before; not measured)
   uint16_t maScaleRPct = 100, maScaleGPct = 100, maScaleBPct = 100;
   uint8_t brightnessPct = 100;
-  uint16_t riseMs = 120;
+  uint16_t riseMs = 0;  // v0.72 (was 120)
+  unsigned long lastHousekeeping = 0;  // v0.73
   uint8_t peakEmphasisPct = 50;
   String layout = "tv";                      // tv | inset | custom
   String lampPositions = "";                 // custom layout: "0,0.5,1" (one per lamp, -1 = not shown)
   uint8_t dtlsLimitS = 3;                    // the TV's handshake limit, see tv_lock.hpp
   bool autoStart = false;                    // v0.40: Start by itself after boot (the page's choice)
   bool demoEnabled = false;
+  // v0.76 (user 2026-12-06): the boot intro - on a power-on (the TV's USB powers the ESP) the strip plays the
+  // TV's Ambilight start-up flow, introDelayDs tenths of a second after the ESP's own start (when the TV's colours
+  // begin; v0.77: tenths, measured 11.5 s on the 65OLED707). Stored in WLED's config as seconds (introDelayS, float).
+  bool introOn = true;
+  uint16_t introDelayDs = 115;
+  uint16_t introLevelPct = 100;  // v0.78: the intro's brightness (50..300 % of the TV-like level)
+  uint16_t introLenDs = 165;     // v0.80: the intro's length in tenths of a second (130..200), only its end moves
+  // v0.78: the power-on white before the app runs (Wi-Fi takes ~9 s): 0 = not decided yet, 1 = showing, 2 = off
+  uint8_t bootWhiteState = 0;
+  double bootWhiteLv[3] = {0.0, 0.0, 0.0};
+  unsigned long bootWhiteMs = 0;
+  bool bootWhiteForce = false, bootWhiteSavedForce = false;
   // v0.44: «Νυχτερινό όριο» (see ambi_bottom::Night)
   bool nightOn = false;
   uint8_t nightFrom = 23, nightTo = 7, nightPct = 40;                  // v0.43 (user): the Demo exists only with this option on (Συσκευή)
@@ -146,6 +168,14 @@ private:
   bool initDone = false;
   bool driving = false;
   bool savedGammaOff = false;
+  // v0.52: «hold a test colour» (the companion's calibration): set by the page API (async task) under
+  // pendingMu, shown in loop() over everything else until testUntil
+  bool testPending = false;
+  ambi_bottom::App::TestColour testNext;
+  unsigned long testUntil = 0;  // 0 = no test colour
+  uint8_t testR = 0, testG = 0, testB = 0;
+  bool testGammaSaved = false, testSavedGamma = false;
+  bool testSavedForceMax = false;  // v0.71
   unsigned long lastPoll = 0, lastNotify = 0, lastStatusLed = 0, buttonDownAt = 0;
   bool buttonWasDown = false;
   std::vector<ambi_bottom::Rgb> leds;
@@ -171,6 +201,7 @@ private:
   std::mutex pageMu;                     // the async web task reads pageInfo
   ambi_bottom::PageInfo pageInfo;
   std::mutex pendingMu;                  // strip settings saved from the page, applied in loop()
+  String appIp;  // v0.71: the address the bridge identity was built with
   bool pendingStrip = false;
   ambi_bottom::StripConfig pendingCfg;
   // v0.40: the page's "ESP & WLED" settings (-1 = unchanged), applied in loop()
@@ -180,6 +211,9 @@ private:
     int button = -1;          // v0.41: 1 = the Atom's button opens pairing (ours), 0 = WLED's button 0
     int tz = -1, ntp = -1;    // v0.41: WLED's time zone (0..24) and internet time (NTP) on / off
     int demo = -1;            // v0.43: the Demo option
+    int introOn = -1, introDelay = -1;  // v0.76; introDelay in tenths of a second (v0.77)
+    int introLevel = -1;  // v0.78: %
+    int introLen = -1;    // v0.80: tenths of a second
     int nightOn = -1, nightFrom = -1, nightTo = -1, nightPct = -1;  // v0.44
     int espMa = -1;  // v0.49
     String name;              // v0.41: WLED's device name = the bridge's name to the TV ("" = unchanged)
@@ -295,18 +329,32 @@ private:
     };
     ambi_bottom::Config c;
     c.ip = Network.localIP().toString().c_str();
+    appIp = c.ip.c_str();  // v0.71
     c.http_port = 80;
     c.mac = (bridgeMac.length() == 17 ? bridgeMac : defaultMac()).c_str();
     c.name = serverDescription;  // WLED's own device name
     c.lamps = lamps == 5 ? 5 : 3;
     c.tv_ip = tvIp.c_str();
     c.tv_dtls_limit_s = dtlsLimitS;
+    c.first_install_profile = true;  // v0.74.1: a fresh install starts with the eye-tuned look
     app = new ambi_bottom::App(p, c);
     app->set_strip(stripConfig());
     applyNight();  // v0.44
+    app->set_intro_gain(introLevelPct / 100.0);  // v0.78
+    app->set_intro_length(introLenDs / 10.0);  // v0.80
+    if (bootWhiteForce) {  // v0.78: the pre-app white hands over; onStart() saves WLED's own value
+      arlsForceMaxBri = bootWhiteSavedForce;
+      bootWhiteForce = false;
+    }
     if (autoStart) {  // v0.40: the page's "Αυτόματο Start"
       app->set_running(true);
       app->note("auto Start after boot");
+    }
+    // v0.76: the boot intro, only on a power-on (never after an update, a restart from the page or a crash: the TV
+    // is already on then). Timed from the ESP's own start; Wi-Fi took part of it already.
+    if (introOn && esp_reset_reason() == ESP_RST_POWERON) {
+      const double left = introDelayDs / 10.0 - millis() / 1000.0;
+      app->start_intro(left > 0.0 ? left : 0.0, true);  // v0.78: with the white before / after
     }
     // mbedTLS handshake + the pipeline need a real stack; 12 KB measured nowhere yet (see README).
     // v0.37: pinned to core 0 (WLED's loop runs on core 1) at priority 3: on 2026-11-18 WLED's
@@ -324,12 +372,16 @@ private:
     if (ssdp.listenMulticast(IPAddress(239, 255, 255, 250), 1900)) {
       ssdpListening = true;
       ssdp.onPacket([this](AsyncUDPPacket packet) {
+       try {  // v0.71 (ultra review): the async UDP task must not die on a failed allocation
         if (!app) return;
         std::string msg(reinterpret_cast<const char*>(packet.data()), packet.length());
         const std::vector<std::string> replies = app->ssdp_replies(msg);
         for (const std::string& reply : replies) {
           packet.write(reinterpret_cast<const uint8_t*>(reply.data()), reply.size());
         }
+        if (msg.compare(0, 8, "M-SEARCH") == 0)  // v0.52: «who is asking» (answered or not)
+          app->note_asker(packet.remoteIP().toString().c_str(), "ssdp", ssdpHeader(msg, "ST"), ssdpHeader(msg, "USER-AGENT"),
+                          !replies.empty());
         // v0.37 log: one line per asker per 10 s
         if (!replies.empty()) {
           const uint32_t ip = (uint32_t)packet.remoteIP();
@@ -340,6 +392,8 @@ private:
             app->note(std::string("SSDP search from ") + packet.remoteIP().toString().c_str() + " answered");
           }
         }
+       } catch (const std::bad_alloc&) {
+       }
       });
     }
     announceHue();
@@ -349,6 +403,24 @@ private:
   // takes a service whose NAME contains "Hue" and ends in the bridge's last 6 hex digits (its
   // MAC); WLED's own instance name failed that, so the TV fell back to UPnP (5 s) and the
   // internet check, about 10 s longer every time it looked for the bridge (2026-11-18 log).
+  // v0.52: one header of an SSDP message ("ST", "USER-AGENT"), case-insensitive, "" if missing
+  static std::string ssdpHeader(const std::string& msg, const char* name) {
+    const size_t n = strlen(name);
+    size_t pos = 0;
+    while (pos < msg.size()) {
+      size_t eol = msg.find('\n', pos);
+      if (eol == std::string::npos) eol = msg.size();
+      std::string line = msg.substr(pos, eol - pos);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.size() > n && line[n] == ':' && strncasecmp(line.c_str(), name, n) == 0) {
+        size_t v = n + 1;
+        while (v < line.size() && line[v] == ' ') v++;
+        return line.substr(v);
+      }
+      pos = eol + 1;
+    }
+    return "";
+  }
   std::string hueName, hueId;
   void announceHue() {
     if (!app) return;
@@ -373,9 +445,11 @@ private:
   // the form fields put back together.
   static String takeBody(AsyncWebServerRequest* request) {
     String body;
-    if (request->_tempObject) {
-      body = static_cast<std::string*>(request->_tempObject)->c_str();
-      delete static_cast<std::string*>(request->_tempObject);
+    if (request->_tempObject) {  // v0.61: a malloc'd CamBuf, NUL-terminated (collectBody)
+      CamBuf* b = static_cast<CamBuf*>(request->_tempObject);
+      // v0.71 (ultra review): by its length - a camera buffer reached by another method has no terminator
+      body.concat(reinterpret_cast<const char*>(b->data), (unsigned int)b->len);
+      free(b);
       request->_tempObject = nullptr;
       return body;
     }
@@ -393,7 +467,30 @@ private:
     return body;
   }
 
+  // v0.55 (2026-11-23 panic: JointSpace on + the page unlocked -> a 7.8 KB std::string append failed at 36 KB
+  // free, fragmented -> abort): a page answer is sent straight from its std::string (moved into the response,
+  // read out in TCP-sized pieces) instead of being copied once more into an Arduino String.
+  static void sendJson(AsyncWebServerRequest* request, int code, std::string&& text, const char* type = "application/json") {
+    auto buf = std::make_shared<std::string>(std::move(text));
+    AsyncWebServerResponse* r = request->beginResponse(type, buf->size(),
+        [buf](uint8_t* out, size_t maxLen, size_t index) -> size_t {
+          if (index >= buf->size()) return 0;
+          const size_t n = std::min(maxLen, buf->size() - index);
+          memcpy(out, buf->data() + index, n);
+          return n;
+        });
+    r->setCode(code);
+    request->send(r);
+  }
+
   void handleHttp(AsyncWebServerRequest* request) {
+    try {  // v0.71 (ultra review): out of memory in a Hue request -> 503, not std::terminate
+      handleHttpInner(request);
+    } catch (const std::bad_alloc&) {
+      request->send(503, "application/json", "[{\"error\":{\"type\":901,\"description\":\"low memory\"}}]");
+    }
+  }
+  void handleHttpInner(AsyncWebServerRequest* request) {
     if (!app) {
       request->send(503, "application/json", "[{\"error\":{\"type\":901,\"description\":\"bridge not started (no network yet)\"}}]");
       return;
@@ -415,9 +512,59 @@ private:
   }
 
   static void collectBody(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+    // v0.55: the companion's result (up to 16 KB) goes straight to a file, never whole into RAM; the
+    // handler checks the PIN and the shape, then renames it (or deletes it)
+    if (request->url() == F("/ambi/api/calib_result")) {
+      if (total > 16384) return;
+      // v0.71 (ultra review): no flash write before the PIN - the PIN check of the handler came too late
+      if (request->method() != HTTP_POST || (strlen(settingsPIN) > 0 && !correctPIN)) return;
+      File f = WLED_FS.open(F("/ambi_calib.tmp"), index == 0 ? "w" : "a");
+      if (!f) return;
+      f.write(data, len);
+      if (index == 0 && len) calibFirst = (char)data[0];
+      if (index + len == total && len) calibLast = (char)data[len - 1];
+      f.close();
+      if (index + len == total) calibBytes = total;
+      return;
+    }
+    // v0.61: the companion's camera thumbnail (a JPEG, at most 10 KB) - into RAM, only with room to spare
+    if (request->url() == F("/ambi/api/companion/cam")) {
+      // a malloc'd CamBuf: the web server free()s a _tempObject left behind by an aborted upload
+      if (total > 10240) return;
+      if (index == 0) {
+        // v0.63: 32 KB (was 24): the 10 KB image must leave a page reply's worth of block behind it
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 32000) return;
+        auto* b = static_cast<CamBuf*>(malloc(sizeof(CamBuf) + total));
+        if (!b) return;
+        b->len = 0;
+        b->cap = total;
+        request->_tempObject = b;
+      }
+      auto* b = static_cast<CamBuf*>(request->_tempObject);
+      if (b && index == b->len && b->len + len <= b->cap) {
+        memcpy(b->data + b->len, data, len);
+        b->len += len;
+        b->data[b->len] = 0;  // v0.71: terminated like the other bodies (room: sizeof(CamBuf) has data[1])
+      }
+      return;
+    }
     if (total > 4096) return;  // nothing the TV sends is near this
-    if (index == 0) request->_tempObject = new std::string();
-    if (request->_tempObject) static_cast<std::string*>(request->_tempObject)->append(reinterpret_cast<char*>(data), len);
+    // v0.61: malloc'd (was a new std::string): an aborted request is free()d by the web server, which leaked the
+    // string's buffer
+    if (index == 0) {
+      auto* nb = static_cast<CamBuf*>(malloc(sizeof(CamBuf) + total));
+      if (!nb) return;
+      nb->len = 0;
+      nb->cap = total;
+      nb->data[0] = 0;
+      request->_tempObject = nb;
+    }
+    auto* sb = static_cast<CamBuf*>(request->_tempObject);
+    if (sb && index == sb->len && sb->len + len <= sb->cap) {
+      memcpy(sb->data + sb->len, data, len);
+      sb->len += len;
+      sb->data[sb->len] = 0;  // room: sizeof(CamBuf) has data[1]
+    }
   }
 
   void showIndicator() {
@@ -642,8 +789,13 @@ private:
     j += F(",\"app_slot\":"); j += appSlot;
     j += F(",\"output_age_ms\":"); j += lastOutMs ? (long)(millis() - lastOutMs) : -1L;
     j += F(",\"alloc_fails\":"); j += g_box.fails;  // v0.48: since this boot
+    j += F(",\"page_oom\":"); j += pageOom;  // v0.63: page replies answered 503 after a failed allocation
     j += F(",\"heap_min_api\":\""); j += g_box.min_api; j += '"';
     j += F(",\"heap_min_up_s\":"); j += g_box.min_up_s;
+    // v0.72: what was on at the lowest point loop() saw (heap_min above is the true low-water mark)
+    j += F(",\"heap_min_loop\":"); j += g_box.min_free;
+    j += F(",\"heap_min_streaming\":"); j += g_box.min_streaming ? F("true") : F("false");
+    j += F(",\"heap_min_js\":"); j += g_box.min_js ? F("true") : F("false");
     if (g_box.fails) {  // v0.49: this boot's last failed allocation, at once (not only after a crash)
       char pcs[kPcsLen];
       formatPcs(g_box.fail_pc, pcs);
@@ -675,6 +827,11 @@ private:
     j += F(",\"budget_ma\":"); j += budgetMa;
     j += F(",\"ma_per_led\":"); j += maPerLed;
     j += F(",\"wled_ma_max\":"); j += BusManager::ablMilliampsMax();
+    {  // v0.65: is WLED's LED output RGBW, and does WLED add its own white (it must not, with our rgbw)
+      Bus* b0 = BusManager::getBus(0);
+      j += F(",\"bus_white\":"); j += (b0 && b0->hasWhite()) ? F("true") : F("false");
+      j += F(",\"bus_auto_white\":"); j += b0 ? (int)b0->getAutoWhiteMode() : -1;
+    }
     j += F(",\"wled_ma_target\":"); j += wledAblTarget();  // v0.49.2: what WLED should hold (strip + MA_FOR_ESP)
     j += F(",\"strip_ma\":"); j += stripShareMa();
     j += F(",\"esp_ma\":"); j += espSamePortMa;
@@ -756,6 +913,12 @@ private:
     }
     j += F(",\"auto_start\":"); j += autoStart ? F("true") : F("false");
     j += F(",\"demo_enabled\":"); j += demoEnabled ? F("true") : F("false");
+    j += F(",\"intro_on\":"); j += introOn ? F("true") : F("false");  // v0.76
+    j += F(",\"intro_level_pct\":"); j += introLevelPct;  // v0.78
+    j += F(",\"intro_len_s\":"); j += introLenDs / 10;  // v0.80: tenths, "16.5" / "17"
+    if (introLenDs % 10) { j += '.'; j += introLenDs % 10; }
+    j += F(",\"intro_delay_s\":"); j += introDelayDs / 10;  // v0.77: tenths, "11.5" / "12"
+    if (introDelayDs % 10) { j += '.'; j += introDelayDs % 10; }
     j += F(",\"night_on\":"); j += nightOn ? F("true") : F("false");
     j += F(",\"night_from\":"); j += nightFrom;
     j += F(",\"night_to\":"); j += nightTo;
@@ -839,6 +1002,25 @@ private:
       if (v < 0 || v > 400) { *reply = F("{\"error\":\"esp_ma_0_400\"}"); return 422; }
       p.espMa = v;
     }
+    if (!d["intro_on"].isNull()) {  // v0.76
+      if (!d["intro_on"].is<bool>()) { *reply = F("{\"error\":\"intro_on_bool\"}"); return 422; }
+      p.introOn = d["intro_on"].as<bool>() ? 1 : 0;
+    }
+    if (!d["intro_delay_s"].isNull()) {  // v0.77: seconds with tenths (11.5), kept as tenths
+      const double v = d["intro_delay_s"].is<float>() ? d["intro_delay_s"].as<double>() : -1.0;
+      if (!(v >= 0.0 && v <= 40.0)) { *reply = F("{\"error\":\"intro_delay_0_40\"}"); return 422; }
+      p.introDelay = (int)lround(v * 10.0);
+    }
+    if (!d["intro_level_pct"].isNull()) {  // v0.78
+      const int v = d["intro_level_pct"] | -1;
+      if (v < 50 || v > 300) { *reply = F("{\"error\":\"intro_level_50_300\"}"); return 422; }
+      p.introLevel = v;
+    }
+    if (!d["intro_len_s"].isNull()) {  // v0.80: seconds with tenths, 13-20
+      const double v = d["intro_len_s"].is<float>() ? d["intro_len_s"].as<double>() : -1.0;
+      if (!(v >= 13.0 && v <= 20.0)) { *reply = F("{\"error\":\"intro_len_13_20\"}"); return 422; }
+      p.introLen = (int)lround(v * 10.0);
+    }
     if (!d["demo_enabled"].isNull()) {  // v0.43
       if (!d["demo_enabled"].is<bool>()) { *reply = F("{\"error\":\"demo_enabled_bool\"}"); return 422; }
       p.demo = d["demo_enabled"].as<bool>() ? 1 : 0;
@@ -867,9 +1049,60 @@ private:
 
   // ---- v0.37: the page's API (/ambi/api/...), on WLED's async web task -------------
 
+  // v0.63 (panics #25 / #26: a page reply's std::string / cJSON could not grow while JointSpace's TLS held ~30 KB;
+  // operator new threw and nothing caught it -> abort): a failed allocation answers 503 «busy_low_memory» (the page
+  // and the phone retry) instead of restarting the ESP
+  static inline unsigned long pageOom = 0;
   void handlePageApi(AsyncWebServerRequest* request) {
+    try {
+      handlePageApiInner(request);
+    } catch (const std::bad_alloc&) {
+      ++pageOom;
+      if (request->_tempObject) {  // a body we still own (malloc'd CamBuf)
+        free(request->_tempObject);
+        request->_tempObject = nullptr;
+      }
+      request->send(503, "application/json", F("{\"error\":\"busy_low_memory\"}"));
+    }
+  }
+  void handlePageApiInner(AsyncWebServerRequest* request) {
+    if (request->method() == HTTP_OPTIONS) {  // v0.52: CORS preflight from the companion (an https page);
+      AsyncWebServerResponse* r = request->beginResponse(204);  // WLED's default headers add Allow-Origin etc.
+      // v0.71 (ultra review): the private-network grant only for the companion's own origin, not any web page
+      const String origin = request->hasHeader("Origin") ? request->header("Origin") : String("");
+      if (origin == F("https://thothothodoras.github.io"))
+        r->addHeader(F("Access-Control-Allow-Private-Network"), F("true"));
+      r->addHeader(F("Access-Control-Max-Age"), F("600"));
+      request->send(r);
+      return;
+    }
+    // v0.61: the phone's camera thumbnail, first: its JPEG sits in _tempObject (collectBody) and must not be
+    // copied into a String; the PIN rule still holds
+    if (request->method() == HTTP_POST && request->url() == F("/ambi/api/companion/cam")) {
+      CamBuf* b = static_cast<CamBuf*>(request->_tempObject);
+      request->_tempObject = nullptr;
+      const bool had = b != nullptr;
+      const bool jpeg = had && b->len >= 4 && b->len == b->cap && b->data[0] == 0xFF && b->data[1] == 0xD8;
+      if (!correctPIN || !jpeg) {
+        free(b);
+        request->send(!correctPIN ? 401 : had ? 422 : 503, "application/json",
+                      !correctPIN ? F("{\"error\":\"pin_required\"}") : had ? F("{\"error\":\"jpeg\"}") : F("{\"error\":\"busy_low_memory\"}"));
+        return;
+      }
+      camJpeg = std::shared_ptr<CamBuf>(b, [](CamBuf* p) { free(p); });
+      camAt = millis();
+      request->send(200, "application/json", F("{\"ok\":true}"));
+      return;
+    }
     const String body = takeBody(request);
     const String sub = request->url().substring(9);  // after "/ambi/api"
+    // v0.71 (ultra review): a calibration upload that is turned away below leaves no file and no size behind
+    auto dropCalib = [&] {
+      if (sub == F("/calib_result")) {
+        calibBytes = 0;
+        WLED_FS.remove(F("/ambi_calib.tmp"));
+      }
+    };
     const bool get = request->method() == HTTP_GET, post = request->method() == HTTP_POST;
     if (!app) {
       request->send(503, "application/json", F("{\"error\":\"not_started\"}"));
@@ -877,14 +1110,25 @@ private:
     }
     strncpy(g_box.last_api, sub.c_str(), sizeof(g_box.last_api) - 1);  // v0.48: black box
     // v0.48: below a heap floor the page waits (it retries) instead of pushing the ESP over
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < kPageHeapFloor && sub != F("/diag")) {
+    // v0.55: also the largest free block - the free total was 36 KB when a 7.8 KB string could not be had
+    if ((heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < kPageHeapFloor ||
+         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < kPageBlockFloor) && sub != F("/diag") &&
+        sub != F("/settings/jointspace")) {  // v0.57: switching JointSpace OFF frees ~45 KB - never turned away
+      dropCalib();
       AsyncWebServerResponse* r = request->beginResponse(503, "application/json", F("{\"error\":\"busy_low_memory\"}"));
       r->addHeader(F("Retry-After"), F("1"));
       request->send(r);
       return;
     }
+    // v0.71 (ultra review): the camera picture and the calibration results only with the PIN as well (they
+    // show the room / the setup; WLED answers any origin with Allow-Origin *)
+    if (get && !correctPIN && (sub == F("/companion/cam") || sub == F("/calib_result"))) {
+      request->send(401, "application/json", F("{\"error\":\"pin_required\"}"));
+      return;
+    }
     // Same rule as WLED's own settings: with a settings PIN set, it must be entered first.
     if (post && !correctPIN) {
+      dropCalib();
       request->send(401, "application/json", F("{\"error\":\"pin_required\"}"));
       return;
     }
@@ -905,7 +1149,7 @@ private:
       info.flash_size = flashSize;
       info.fs_used = fsUsed;
       info.fs_total = fsTotal;
-      request->send(200, "application/json", app->page_state_json(info).c_str());
+      sendJson(request, 200, app->page_state_json(info));
     } else if (post && sub == F("/service")) {
       const bool start = body.indexOf(F("\"start\"")) >= 0, stop = body.indexOf(F("\"stop\"")) >= 0;
       if (start == stop) {
@@ -929,14 +1173,30 @@ private:
       request->send(200, "application/json", F("{\"ok\":true}"));
     } else if (get && sub == F("/diag")) {  // v0.44: «Διάγνωση» (read-only)
       request->send(200, "application/json", diagJson());
+    } else if (post && sub == F("/diag/reset")) {  // v0.65: zero the crash counter (PIN rule above), keep «boots»
+      nvs_handle_t h;
+      if (nvs_open("ambibottom", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u32(h, "bad_resets", 0);
+        nvs_erase_key(h, "bad_reason");
+        nvs_commit(h);
+        nvs_close(h);
+      }
+      badResets = 0;
+      lastBadReset = "";
+      lastBoxValid = false;
+      app->note("crash counter reset (from the page)");
+      request->send(200, "application/json", diagJson());
     } else if (get && sub == F("/capture")) {  // v0.44: «Καταγραφή Hue» rows after ?from=
       const unsigned long from = request->hasParam("from") ? strtoul(request->getParam("from")->value().c_str(), nullptr, 10) : 0;
-      request->send(200, "application/json", app->capture_json(from).c_str());
+      if (request->hasParam("fmt") && request->getParam("fmt")->value() == F("bin"))  // v0.65: the tools
+        sendJson(request, 200, app->capture_bin(from), "application/octet-stream");
+      else
+        sendJson(request, 200, app->capture_json(from));
     } else if (post && sub == F("/capture")) {
       if (body.indexOf(F("\"on\":true")) >= 0) app->capture(true);
       else if (body.indexOf(F("\"on\":false")) >= 0) app->capture(false);
       else { request->send(400, "application/json", F("{\"error\":\"on_bool\"}")); return; }
-      request->send(200, "application/json", app->capture_json(0x7fffffff).c_str());
+      sendJson(request, 200, app->capture_json(0x7fffffff));
     } else if (get && sub == F("/security")) {  // v0.42: what is protected and what is not
       request->send(200, "application/json", securityJson());
     } else if (post && sub == F("/security")) {
@@ -960,13 +1220,13 @@ private:
       configNeedsWrite = true;  // the async task only sets it; WLED writes cfg.json from its loop
       request->send(200, "application/json", securityJson());
     } else if (get && sub == F("/strip_stats")) {  // v0.41: the LED wear log («Καταπόνηση LED»)
-      request->send(200, "application/json", app->strip_stats_json(correctPIN).c_str());
+      sendJson(request, 200, app->strip_stats_json(correctPIN));
     } else if (post && sub == F("/strip_stats/reset")) {
       app->strip_stats_reset();  // writes the file: the async task, but WLED never writes this one
-      request->send(200, "application/json", app->strip_stats_json(true).c_str());
+      sendJson(request, 200, app->strip_stats_json(true));
     } else if (post && sub == F("/strip_stats/install")) {
       app->strip_stats_install();
-      request->send(200, "application/json", app->strip_stats_json(true).c_str());
+      sendJson(request, 200, app->strip_stats_json(true));
     } else if (get && sub == F("/settings/device")) {  // v0.40: WLED's Length / pin, lamps, auto Start
       request->send(200, "application/json", deviceSettingsJson());
     } else if (post && sub == F("/settings/device")) {
@@ -977,19 +1237,32 @@ private:
       request->send(200, "application/json", correctPIN ? F("{\"available\":false,\"local\":false,\"configured\":false,\"logged_in\":false,\"can_edit\":true}")
                                                        : F("{\"available\":false,\"local\":false,\"configured\":false,\"logged_in\":false,\"can_edit\":false}"));
     } else if (get && sub == F("/settings/strip")) {
-      request->send(200, "application/json", app->strip_settings_json(correctPIN, strip.getLengthTotal()).c_str());
+      sendJson(request, 200, app->strip_settings_json(correctPIN, strip.getLengthTotal()));
     } else if (post && sub == F("/settings/strip")) {
       std::string reply;
       ambi_bottom::StripConfig applied;
-      const int code = app->post_strip_settings(body.c_str(), strip.getLengthTotal(), &reply, &applied);
-      if (code == 200) {
+      bool previewed = false;  // v0.51: the eye sliders - nothing to WLED's cfg.json, no flash write
+      const int code = app->post_strip_settings(body.c_str(), strip.getLengthTotal(), &reply, &applied, &previewed);
+      if (code == 200 && !previewed) {
         std::lock_guard<std::mutex> lk(pendingMu);
         pendingCfg = applied;
         pendingStrip = true;
       }
-      request->send(code, "application/json", reply.c_str());
+      sendJson(request, code, std::move(reply));
+    } else if (get && sub == F("/discovery")) {  // v0.52: «Ποιος ρωτάει»
+      sendJson(request, 200, app->discovery_json());
+    } else if (post && sub == F("/test_colour")) {  // v0.52: the companion's «hold a test colour»
+      std::string reply;
+      ambi_bottom::App::TestColour tc;
+      const int code = app->post_test_colour(body.c_str(), &reply, &tc);
+      if (code == 200) {
+        std::lock_guard<std::mutex> lk(pendingMu);
+        testNext = tc;
+        testPending = true;
+      }
+      sendJson(request, code, std::move(reply));
     } else if (get && sub == F("/settings/wb_slots")) {  // v0.50
-      request->send(200, "application/json", app->wb_slots_json(correctPIN).c_str());
+      sendJson(request, 200, app->wb_slots_json(correctPIN));
     } else if (post && sub == F("/settings/wb_slots")) {
       std::string reply;
       ambi_bottom::StripConfig applied;
@@ -1000,33 +1273,106 @@ private:
         pendingCfg = applied;
         pendingStrip = true;
       }
-      request->send(code, "application/json", reply.c_str());
+      sendJson(request, code, std::move(reply));
     } else if (get && sub == F("/settings/jointspace")) {
-      request->send(200, "application/json", app->jointspace_settings_json(correctPIN).c_str());
+      sendJson(request, 200, app->jointspace_settings_json(correctPIN));
     } else if (post && sub == F("/settings/jointspace")) {
       std::string reply;
       const int code = app->post_jointspace_settings(body.c_str(), &reply);
-      request->send(code, "application/json", reply.c_str());
+      sendJson(request, code, std::move(reply));
     } else if (get && sub == F("/jointspace/pair")) {  // v0.45: JointSpace pairing from the page
-      request->send(200, "application/json", app->js_pair_json().c_str());
+      sendJson(request, 200, app->js_pair_json());
     } else if (post && sub == F("/jointspace/pair")) {
       std::string reply;
       const int code = app->js_pair_start(body.c_str(), &reply);
-      request->send(code, "application/json", reply.c_str());
+      sendJson(request, code, std::move(reply));
     } else if (post && sub == F("/jointspace/pair/pin")) {
       std::string reply;
       const int code = app->js_pair_pin(body.c_str(), &reply);
-      request->send(code, "application/json", reply.c_str());
+      sendJson(request, code, std::move(reply));
+    } else if (get && sub == F("/companion")) {  // v0.55: the companion's mailbox
+      String info;
+      if (WLED_FS.exists(F("/ambi_calib.json"))) {  // v0.61: + the two before it, and whether a camera image is there
+        String sizes;
+        for (const char* fn : {"/ambi_calib.json", "/ambi_calib_1.json", "/ambi_calib_2.json"}) {
+          long sz = 0;
+          if (WLED_FS.exists(fn)) {
+            File f = WLED_FS.open(fn, "r");
+            if (f) { sz = (long)f.size(); f.close(); }
+          }
+          if (sizes.length()) sizes += ',';
+          sizes += String(sz);
+        }
+        info = String(F("{\"size\":")) + sizes.substring(0, sizes.indexOf(',')) + F(",\"sizes\":[") + sizes + "]}";
+      }
+      std::string reply = app->companion_json(info.c_str());
+      if (camJpeg && reply.size() > 1) reply.insert(reply.size() - 1, ",\"cam\":" + std::to_string(millis() - camAt));
+      sendJson(request, 200, std::move(reply));
+    } else if (get && sub == F("/companion/cam")) {
+      auto img = camJpeg;
+      if (!img) {
+        request->send(404, "application/json", F("{\"error\":\"no_image\"}"));
+        return;
+      }
+      AsyncWebServerResponse* r = request->beginResponse(F("image/jpeg"), img->len,
+          [img](uint8_t* out, size_t maxLen, size_t index) -> size_t {
+            if (index >= img->len) return 0;
+            const size_t n = std::min(maxLen, img->len - index);
+            memcpy(out, img->data + index, n);
+            return n;
+          });
+      r->addHeader(F("Cache-Control"), F("no-store"));
+      request->send(r);
+    } else if (post && sub == F("/companion")) {
+      std::string reply;
+      const int code = app->post_companion(body.c_str(), &reply);
+      sendJson(request, code, std::move(reply));
+    } else if (post && sub == F("/calib_result")) {
+      const size_t n = calibBytes;
+      calibBytes = 0;
+      if (n == 0 || !WLED_FS.exists(F("/ambi_calib.tmp"))) {
+        WLED_FS.remove(F("/ambi_calib.tmp"));
+        request->send(413, "application/json", F("{\"error\":\"empty_or_too_big\"}"));
+      } else if (calibFirst != '{' || calibLast != '}') {
+        WLED_FS.remove(F("/ambi_calib.tmp"));
+        request->send(422, "application/json", F("{\"error\":\"json_object\"}"));
+      } else {
+        // v0.61: the last three results (ambi_calib.json = the newest, _1, _2 older)
+        WLED_FS.remove(F("/ambi_calib_2.json"));
+        if (WLED_FS.exists(F("/ambi_calib_1.json"))) WLED_FS.rename(F("/ambi_calib_1.json"), F("/ambi_calib_2.json"));
+        if (WLED_FS.exists(F("/ambi_calib.json"))) WLED_FS.rename(F("/ambi_calib.json"), F("/ambi_calib_1.json"));
+        const bool ok = WLED_FS.rename(F("/ambi_calib.tmp"), F("/ambi_calib.json"));
+        request->send(ok ? 200 : 500, "application/json", ok ? String(F("{\"ok\":true,\"size\":")) + String((long)n) + "}" : String(F("{\"error\":\"save_failed\"}")));
+        if (ok) app->note("companion: result saved");
+      }
+    } else if (get && sub == F("/calib_result")) {
+      const int n = request->hasArg(F("n")) ? request->arg(F("n")).toInt() : 0;  // v0.61: 0 newest, 1, 2
+      const char* fn = n == 1 ? "/ambi_calib_1.json" : n == 2 ? "/ambi_calib_2.json" : "/ambi_calib.json";
+      if (!WLED_FS.exists(fn)) request->send(404, "application/json", F("{\"error\":\"no_result\"}"));
+      else request->send(WLED_FS, fn, F("application/json"));
     } else if (get && sub == F("/log")) {
-      request->send(200, "application/json", app->log_json().c_str());
+      sendJson(request, 200, app->log_json());
+    } else if (post && sub == F("/intro")) {  // v0.76: {"play":true} = the boot intro now, {"stop":true}
+      if (body.indexOf(F("\"stop\":true")) >= 0) {
+        app->stop_intro();
+        request->send(200, "application/json", F("{\"ok\":true}"));
+      } else if (body.indexOf(F("\"play\":true")) < 0) {
+        request->send(422, "application/json", F("{\"error\":\"play_or_stop\"}"));
+      } else if (!app->running()) {
+        request->send(409, "application/json", F("{\"error\":\"stopped\"}"));
+      } else if (!app->start_intro(0.0)) {
+        request->send(409, "application/json", F("{\"error\":\"tv_streaming\"}"));
+      } else {
+        request->send(200, "application/json", F("{\"ok\":true}"));
+      }
     } else if (get && sub == F("/demo")) {
-      request->send(200, "application/json", app->demo_json().c_str());
+      sendJson(request, 200, app->demo_json());
     } else if (post && sub == F("/demo")) {
       if (!demoEnabled && body.indexOf(F("\"on\":true")) >= 0) {  // v0.43: the option is off
         request->send(409, "application/json", F("{\"error\":\"demo_disabled\"}"));
         return;
       }
-      if (app->post_demo(body.c_str())) request->send(200, "application/json", app->demo_json().c_str());
+      if (app->post_demo(body.c_str())) sendJson(request, 200, app->demo_json());
       else request->send(400, "application/json", F("{\"error\":\"invalid_json\"}"));
     } else {
       request->send(404, "application/json", F("{\"error\":\"not_on_esp\"}"));  // Linux-only parts of the page
@@ -1163,6 +1509,63 @@ public:
     for (unsigned i = used; i < len; i++) strip.setPixelColor(i, (uint32_t)0);
   }
 
+  // v0.78 (user 2026-12-06: «από το πρώτο δευτερόλεπτο που ανοίγει μέχρι να πάρει σήμα ... το λευκό»): on a power-on
+  // with the intro and «Αυτόματο Start» on, the strip shows the near-black white (black_led_*, dithered exactly as
+  // the renderer does) from WLED's first loop until the app runs (Wi-Fi); the app's intro takes over with the same
+  // white. No network: given back to WLED after the time the white would have lasted anyway.
+  void bootWhiteBeforeApp(unsigned long now) {
+    if (bootWhiteState == 0) {
+      bootWhiteState = 2;
+      if (introOn && autoStart && esp_reset_reason() == ESP_RST_POWERON) {
+        if (!nvsOpen) nvsOpen = nvs_open("ambibottom", NVS_READWRITE, &nvs) == ESP_OK;
+        std::string saved;
+        size_t len = 0;
+        if (nvsOpen && nvs_get_str(nvs, "strip", nullptr, &len) == ESP_OK && len > 1) {
+          saved.resize(len);
+          if (nvs_get_str(nvs, "strip", &saved[0], &len) == ESP_OK) saved.resize(len - 1);
+          else saved.clear();
+        }
+        if (ambi_bottom::App::boot_white_levels(saved, bootWhiteLv)) bootWhiteState = 1;
+      }
+    }
+    if (bootWhiteState != 1) return;
+    const double limit = introDelayDs / 10.0 + introLenDs / 10.0 + ambi_bottom::App::kIntroWhiteAfterS;
+    if (now / 1000.0 > limit) {
+      bootWhiteState = 2;
+      if (driving) {
+        driving = false;
+        arlsDisableGammaCorrection = savedGammaOff;
+      }
+      if (bootWhiteForce) {
+        arlsForceMaxBri = bootWhiteSavedForce;
+        bootWhiteForce = false;
+      }
+      if (realtimeMode) exitRealtime();
+      return;
+    }
+    if (bootWhiteMs && now - bootWhiteMs < 40) return;
+    bootWhiteMs = now ? now : 1;
+    if (!driving) {
+      driving = true;
+      savedGammaOff = arlsDisableGammaCorrection;
+      arlsDisableGammaCorrection = true;  // linear LED values, as the pipeline's
+    }
+    if (!bootWhiteForce) {
+      bootWhiteSavedForce = arlsForceMaxBri;
+      arlsForceMaxBri = true;
+      bootWhiteForce = true;
+    }
+    realtimeLock(2500, REALTIME_MODE_GENERIC);
+    if (realtimeOverride == REALTIME_OVERRIDE_NONE) {
+      const unsigned n = min(usedLeds(), (unsigned)strip.getLengthTotal());
+      for (unsigned i = 0; i < n; i++)
+        setRealtimePixel(i, ambi_bottom::App::dither_level(bootWhiteLv[0], (int)i, 0),
+                         ambi_bottom::App::dither_level(bootWhiteLv[1], (int)i, 1),
+                         ambi_bottom::App::dither_level(bootWhiteLv[2], (int)i, 2), 0);
+      e131NewData = true;
+    }
+  }
+
   void setup() override {
     // v0.44: boot / unexpected-reset counters (NVS, written once per boot)
     {
@@ -1210,13 +1613,28 @@ public:
     }
     if (statusPin >= 0 && !PinManager::allocatePin(statusPin, true, PinOwner::UM_Unspecified)) statusPin = -1;
     // v0.44: /json/cfg only with the PIN (CVE-2026-71264; see guardedCfg)
-    server.on("/json/cfg", HTTP_GET, [](AsyncWebServerRequest* request) { guardedCfg(request); });
+    // v0.71 (ultra review): WLED picks the config view by «cfg» ANYWHERE in the path (json.cpp: url.indexOf("cfg")
+    // > 0), so /json/cfg.json or /json/xcfg got past a guard on the exact path. This takes every GET /json...
+    // (registered before WLED's own «/json», which it replaces with the same serveJson) and guards those.
+    server.on("/json", HTTP_GET, [](AsyncWebServerRequest* request) {
+      if (request->url().indexOf(F("cfg")) > 0) guardedCfg(request);
+      else serveJson(request);
+    });
     // The fake bridge's two paths, on WLED's own server (see the header comment).
-    server.on("/description.xml", HTTP_GET, [this](AsyncWebServerRequest* request) { handleHttp(request); });
+    server.on("/description.xml", HTTP_GET, [this](AsyncWebServerRequest* request) {
+      if (app)  // v0.52: «who is asking»
+        app->note_asker(request->client()->remoteIP().toString().c_str(), "description", "/description.xml",
+                        request->hasHeader("User-Agent") ? request->header("User-Agent").c_str() : "", true);
+      handleHttp(request);
+    });
     server.on("/api", HTTP_ANY, [this](AsyncWebServerRequest* request) { handleHttp(request); }, nullptr, collectBody);
     // State as JSON, and the link button for when nobody can reach the real one.
     server.on("/ambibottom/status", HTTP_GET, [this](AsyncWebServerRequest* request) {
-      request->send(200, "application/json", app ? app->status_json(nowS()).c_str() : "{\"started\":false}");
+      try {  // v0.71 (ultra review)
+        request->send(200, "application/json", app ? app->status_json(nowS()).c_str() : "{\"started\":false}");
+      } catch (const std::bad_alloc&) {
+        request->send(503, "application/json", "{\"error\":\"busy_low_memory\"}");
+      }
     });
     server.on("/ambibottom/pair", HTTP_POST, [this](AsyncWebServerRequest* request) {
       // Same protection as WLED's own settings: with a settings PIN set, it must be entered.
@@ -1264,6 +1682,14 @@ public:
   }
 
   void connected() override {
+    // v0.71 (ultra review): the bridge identity (description.xml, SSDP LOCATION, /api config) holds the address of
+    // the first start; with a new DHCP lease after a reconnect the TV would look for the old one until a reboot
+    const String ipNow = Network.localIP().toString();
+    if (app && appIp.length() && ipNow != appIp && ipNow != F("0.0.0.0")) {
+      app->note(std::string("new address ") + ipNow.c_str() + " (was " + appIp.c_str() + "): restarting so the TV finds it");
+      std::lock_guard<std::mutex> lk(pendingMu);
+      pendingDev.restart = true;
+    }
     startApp();
     announceHue();  // v0.38: also after a Wi-Fi reconnect (WLED restarts mDNS then)
   }
@@ -1295,7 +1721,10 @@ public:
       }
       buttonWasDown = down;
     }
-    if (!app) return;
+    if (!app) {
+      bootWhiteBeforeApp(now);  // v0.78
+      return;
+    }
 
     // v0.37: settings saved from the page -> the usermod's own fields (cfg.json) too
     {
@@ -1375,6 +1804,18 @@ public:
           app->note(std::string("power: the board ") + (espSamePortMa ? "shares the strip's port (" + std::to_string(espSamePortMa) + " mA counted)" : "has its own port"));
           configNeedsWrite = true;
         }
+        if (dev.introOn >= 0 && (dev.introOn == 1) != introOn) { introOn = dev.introOn == 1; configNeedsWrite = true; }  // v0.76
+        if (dev.introDelay >= 0 && dev.introDelay != introDelayDs) { introDelayDs = (uint16_t)dev.introDelay; configNeedsWrite = true; }
+        if (dev.introLevel >= 0 && dev.introLevel != introLevelPct) {  // v0.78
+          introLevelPct = (uint16_t)dev.introLevel;
+          app->set_intro_gain(introLevelPct / 100.0);
+          configNeedsWrite = true;
+        }
+        if (dev.introLen >= 0 && dev.introLen != introLenDs) {  // v0.80
+          introLenDs = (uint16_t)dev.introLen;
+          app->set_intro_length(introLenDs / 10.0);
+          configNeedsWrite = true;
+        }
         if (dev.demo >= 0 && (dev.demo == 1) != demoEnabled) {  // v0.43
           demoEnabled = dev.demo == 1;
           if (!demoEnabled) app->post_demo("{\"on\":false}");
@@ -1443,9 +1884,13 @@ public:
           else onStop();
         }
       }
+      if (now - lastHousekeeping >= 1000) {  // v0.73: an idle stream goes back to stream.active false
+        lastHousekeeping = now;
+        app->housekeeping(nowS());
+      }
       bool release = false;
       const bool fresh = app->poll_leds(nowS(), leds, &release);  // always: keeps the stream's state current
-      if (running) {
+      if (running) {  // v0.74: the v0.65 dither test (POST /ambi/api/dither) is gone
         if (fresh) {
           if (!driving) {
             driving = true;
@@ -1455,7 +1900,7 @@ public:
           realtimeLock(2500, REALTIME_MODE_GENERIC);
           if (realtimeOverride == REALTIME_OVERRIDE_NONE) {
             const unsigned n = min((unsigned)leds.size(), (unsigned)strip.getLengthTotal());
-            for (unsigned i = 0; i < n; i++) setRealtimePixel(i, leds[i].r, leds[i].g, leds[i].b, 0);
+            for (unsigned i = 0; i < n; i++) setRealtimePixel(i, leds[i].r, leds[i].g, leds[i].b, leds[i].w);  // v0.65: w = 0 unless rgbw
             e131NewData = true;  // WLED's own loop calls strip.show()
             fpsFrames++;
             lastOutMs = now ? now : 1;  // v0.44
@@ -1467,7 +1912,10 @@ public:
           if (realtimeMode) exitRealtime();
           lastBlack = 0;
         }
-        if (!driving) {
+        // v0.71 (ultra review): not while a companion test colour is held - the Demo / black branch left realtime
+        // every pass and the test colour re-entered it (black frames, a WLED state change per loop)
+        const bool testHeld = testUntil && (long)(testUntil - now) > 0;
+        if (!driving && !testHeld) {
           const ambi_bottom::Demo d = app->demo();
           if (d.on) {
             if (!demoApplied || !sameDemo(d, appliedDemo) || realtimeMode) applyDemo(d);
@@ -1485,6 +1933,56 @@ public:
           }
         }
       }
+      {  // v0.52: a test colour from the companion: raw PWM on every LED, over the TV and with the service stopped
+        bool tp = false;
+        ambi_bottom::App::TestColour tc;
+        {
+          std::lock_guard<std::mutex> lk(pendingMu);
+          if (testPending) {
+            tp = true;
+            tc = testNext;
+            testPending = false;
+          }
+        }
+        if (tp) {
+          if (tc.on) {
+            testUntil = (now + tc.ms) ? now + tc.ms : 1;
+            testR = tc.r;
+            testG = tc.g;
+            testB = tc.b;
+          } else if (testUntil) {
+            testUntil = now;  // ends below
+          }
+        }
+        if (testUntil) {
+          if ((long)(testUntil - now) > 0) {
+            if (!testGammaSaved) {
+              testSavedGamma = arlsDisableGammaCorrection;
+              testSavedForceMax = running ? savedForceMaxBri : arlsForceMaxBri;  // v0.71: WLED's own setting
+              testGammaSaved = true;
+            }
+            arlsDisableGammaCorrection = true;  // the exact PWM asked for
+            // v0.71 (ultra review): ...and at full brightness - with the service stopped onStart() had not forced
+            // it, so the «raw PWM» came out × WLED's brightness (128 by default)
+            arlsForceMaxBri = true;
+            realtimeLock(2500, REALTIME_MODE_GENERIC);
+            if (realtimeOverride == REALTIME_OVERRIDE_NONE) {
+              for (unsigned i = 0; i < strip.getLengthTotal(); i++) setRealtimePixel(i, testR, testG, testB, 0);
+              e131NewData = true;  // the LEDs past "LEDs used" are still blacked in handleOverlayDraw
+            }
+          } else {
+            testUntil = 0;
+            if (testGammaSaved) {
+              if (driving) savedGammaOff = testSavedGamma;  // the TV took over meanwhile: restore at its end
+              else arlsDisableGammaCorrection = testSavedGamma;
+              arlsForceMaxBri = running ? true : testSavedForceMax;  // v0.71: running = onStart() set it on
+              testGammaSaved = false;
+            }
+            if (!driving && !running && realtimeMode) exitRealtime();  // service stopped: the strip back to WLED
+            lastBlack = 0;
+          }
+        }
+      }
       if (now - fpsWindowStart >= 1000) {
         outputFps = fpsFrames * 1000.0f / (now - fpsWindowStart);
         fpsFrames = 0;
@@ -1497,9 +1995,11 @@ public:
       if (wifiWasUp && !up) wifiDrops++;
       wifiWasUp = up;
     }
+    if (camJpeg && millis() - camAt > 60000) camJpeg.reset();  // v0.61: the phone stopped sending: free it
     if (now - lastStatsSave >= 10000) {  // v0.41: the wear log goes to flash every few minutes while it changes
       lastStatsSave = now;
-      app->save_stats_if_due();
+      // v0.56: the text is ~7 KB in one block - not while the heap is fragmented (it stays due: next try in 10 s)
+      if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= kPageBlockFloor) app->save_stats_if_due();
     }
     if (ssdpListening && now - lastNotify >= 30000) {
       lastNotify = now;
@@ -1578,6 +2078,10 @@ public:
     top[F("autoStart")] = autoStart;
     top[F("hueOnlyIp")] = hueOnlyIp;
     top[F("demoEnabled")] = demoEnabled;
+    top[F("introOn")] = introOn;  // v0.76
+    top[F("introDelayS")] = introDelayDs / 10.0f;  // v0.77: seconds with tenths
+    top[F("introLevelPct")] = introLevelPct;  // v0.78
+    top[F("introLenS")] = introLenDs / 10.0f;  // v0.80: seconds with tenths
     top[F("nightOn")] = nightOn;
     top[F("nightFrom")] = nightFrom;
     top[F("nightTo")] = nightTo;
@@ -1601,7 +2105,7 @@ public:
     ok &= getJsonValue(top[F("maScaleGPct")], maScaleGPct, (uint16_t)100);
     ok &= getJsonValue(top[F("maScaleBPct")], maScaleBPct, (uint16_t)100);
     ok &= getJsonValue(top[F("brightnessPct")], brightnessPct, (uint8_t)100);
-    ok &= getJsonValue(top[F("riseMs")], riseMs, (uint16_t)120);
+    ok &= getJsonValue(top[F("riseMs")], riseMs, (uint16_t)0);
     ok &= getJsonValue(top[F("peakEmphasisPct")], peakEmphasisPct, (uint8_t)50);
     ok &= getJsonValue(top[F("layout")], layout, "tv");
     ok &= getJsonValue(top[F("lampPositions")], lampPositions, "");
@@ -1609,6 +2113,24 @@ public:
     ok &= getJsonValue(top[F("autoStart")], autoStart, false);
     ok &= getJsonValue(top[F("hueOnlyIp")], hueOnlyIp, "");
     ok &= getJsonValue(top[F("demoEnabled")], demoEnabled, false);
+    ok &= getJsonValue(top[F("introOn")], introOn, true);  // v0.76
+    {  // v0.77: seconds with tenths; a v0.76 config holds whole seconds (read the same way)
+      float s = 11.5f;
+      ok &= getJsonValue(top[F("introDelayS")], s, 11.5f);
+      if (!(s >= 0.0f)) s = 11.5f;
+      if (s > 40.0f) s = 40.0f;
+      introDelayDs = (uint16_t)lroundf(s * 10.0f);
+    }
+    ok &= getJsonValue(top[F("introLevelPct")], introLevelPct, (uint16_t)100);  // v0.78
+    if (introLevelPct < 50) introLevelPct = 50;
+    if (introLevelPct > 300) introLevelPct = 300;
+    {  // v0.80
+      float s = 16.5f;
+      ok &= getJsonValue(top[F("introLenS")], s, 16.5f);
+      if (!(s >= 13.0f)) s = 13.0f;
+      if (s > 20.0f) s = 20.0f;
+      introLenDs = (uint16_t)lroundf(s * 10.0f);
+    }
     ok &= getJsonValue(top[F("nightOn")], nightOn, false);
     ok &= getJsonValue(top[F("nightFrom")], nightFrom, (uint8_t)23);
     ok &= getJsonValue(top[F("nightTo")], nightTo, (uint8_t)7);

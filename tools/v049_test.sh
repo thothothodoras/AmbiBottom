@@ -37,13 +37,13 @@ check "flash: page + patch < 90 KB gz (v0.48: 60 + 66 KB)" "[ \$(grep -o 'AMBI_P
 
 # ---- page content
 P="$D/en.html"
-check "camera card: buttons (+ Undo, v0.49.1), canvas, photo input, manual neutral switch; in the settings index" "for id in camStart camFile camAuto camUndo camStop camCanvas camManual; do grep -q \"id=\\\"\$id\\\"\" $P || exit 1; done; grep -q 'data-goto=\"espCamPanel\"' $P"
-check "settings index scrolls, never puts #<card> in the address (it hid the Settings tab)" "! grep -q '<a href=\"#esp' $P && [ \$(grep -o 'data-goto=' $P | wc -l) = 7 ]"
+check "v0.55: the camera card became «Χρώμα ταινίας» (the companion calibrates); in the settings index" "grep -q 'id=\"espCamPanel\"' $P && grep -q 'data-goto=\"espCamPanel\"' $P && ! grep -q 'id=\"camCanvas\"' $P"
+check "settings index scrolls, never puts #<card> in the address (it hid the Settings tab)" "! grep -q '<a href=\"#esp' $P && [ \$(grep -o 'data-goto=' $P | wc -l) = 10 ]"  # v0.52: + who is asking; v0.75: grouped index of 10
 check "mobile header: one row for PIN / EN / WLED, status + lamps full width" "grep -q '.top-actions .inputs-status{flex:1 1 100%' $P && grep -q 'flex-direction:row!important' $P"
 check "output label from the board (chip · name)" "grep -q 'id=\"outTargetLabel\"' $P && grep -q 'dev.chip' $P"
 check "state polling: not while the tab is hidden, never two at once" "grep -q 'if(document.hidden||pollBusy)return;' $P"
-check "no identity / discovery requests on the ESP" "grep -q 'async function loadIdentity(){return;' $P && grep -q 'async function loadDiscovery(){return;' $P"
-check "camera: one step at a time, a photo is used once, Undo" "grep -q 'if(!cam.auto||cam.busy)return;' $P && grep -q 'cam.used===cam.img' $P"
+check "no identity requests on the ESP (discovery is back in v0.52, GET /ambi/api/discovery)" "! grep -q 'loadIdentity' $P && ! grep -q 'api/identity' $P && grep -q 'api/discovery' $P"
+check "v0.55: the old camera steps are gone (no cam.auto / cam.used)" "! grep -q 'cam.auto' $P && ! grep -q 'cam.used' $P"
 check "keep pure colours switch + the board's port share field" "grep -q 'id=\"setWbKeep\"' $P && grep -q 'id=\"devEspMa\"' $P"
 
 # ---- API

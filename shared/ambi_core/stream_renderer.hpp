@@ -55,6 +55,9 @@ private:
     bool have_frame_ = false;
     double last_frame_ = 0.0, last_out_ = 0.0, last_repeat_ = 0.0, start_ = 0.0;
     bool started_ = false;
+    // v0.67: the lowest bri seen with the TV's black xy lately (the floor; it creeps up 20 / s so a higher Ambilight
+    // brightness is followed) and the time of the last frame for that creep
+    double floor_min_ = 4112.0, floor_t_ = -1.0;
     double ma_ = 0.0;
     RenderInfo info_;
     RiseState rise_;  // v0.33: soft start after a start / pause

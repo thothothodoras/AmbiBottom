@@ -3,6 +3,98 @@
 Versions before 0.36 were the Linux bridge only (Mode B). Firmware images are
 attached to the GitHub releases, not stored in the repository.
 
+## 0.80
+**Start-up effect.** When a Philips Ambilight TV is switched on, its sides play a short start-up
+flow while the TV boots, before Ambilight+hue runs. The board gets its power from the TV's USB port,
+so on a power-on it now plays its own version on the strip, in step with the TV:
+- a dim white from the first second (the TV's own near-black white),
+- then the start-up colours (blue on the left half, yellow on the right, mixed in the middle),
+- then the white again until the TV's picture arrives (at most 2 minutes after the effect).
+
+Only after a real power-on (never after an update, a restart from the page or a crash) and only with
+*Auto Start* on; the TV's stream or lamp commands end it at once. The current limit applies; it is
+not counted in the LED use log.
+- *Bridge & settings → Device → Start-up effect*: on / off, delay after power-on in tenths of a
+  second (default **11.5 s**, measured on a 65OLED707), length 13–20 s (default 16.5 s, only the end
+  moves), brightness 50–300 %, and *Play the effect now* to try it with the TV off.
+- LED use: below 10 equivalent hours the bars show faint, provisional colours instead of grey.
+- Smaller page (texts only the old Linux bridge used are gone).
+- Companion page 0.23: lock / start from the ESP page ask for a Cast session first.
+
+## 0.75
+**A redesigned ESP page** (the page is now built from its own source; the old Linux page is no longer developed).
+- Header: one status chip (all live / sides off / TV off …), a RAM chip, a security chip instead of the banner.
+  The connection menu shows each input in one row (rate, latency, 30 s chart) and the last ESP events;
+  the lamps menu shows one row per lamp (and the right channel count with 5 lamps).
+- Live: the strip card first, LED wear as three numbers, one selector for the bottom view, map settings
+  behind ⚙, LED tooltips. When a source stops, its last colours stay, hatched, with their age.
+- Bridge & settings: grouped index (Basics · TV connection · Security · Tools) that follows the scroll;
+  the tools are folded and ask the ESP nothing while folded. Switches, an unsaved-changes bar, toasts.
+- Phone: a compact sticky header and an index of chips. Larger text, better contrast, focus rings.
+- Smaller page (unused code removed).
+
+## 0.74.2
+Everything since 0.50, grouped (the in-between versions ran only on the author's TV).
+
+**Colour**
+- **Colours like the TV's own LEDs** (*Bridge & settings → Strip*): the TV hands its Hue lamps the square root of what it gives its own LEDs and a
+  different colour mix; the strip now undoes both (level squared, a colour matrix learned from
+  about half an hour of normal TV), with a **gain** to match your strip to the factory sides.
+- **Per-hue correction**: hue shift, saturation and brightness for every 30° of hue, as a live
+  setting (saturated blue, cyan, green, purple were dull and shifted before).
+- **Black**: in a black picture the TV never switches its Hue lamps off (it sends one dim
+  white). The strip can show it as sent, switch off, or show a chosen **LED black** with
+  decimals (e.g. 1.4 / 1 / 0.85) that is the same in fully and partly black pictures, with a
+  smooth way out of black (no blink) and a matching white point for very dark tones.
+- **Dithering** in dark tones (spatial, no flicker), off by default.
+- **Colour slots** keep the whole colour profile (calibration, internal colours, per-hue table,
+  eye trims); the companion phone page can measure, preview and store a correction from the
+  ESP page.
+- JointSpace corners count less when their sample is old and not at all across a scene cut.
+- **A fresh install starts with the author's look** (his TV, a WS2812B 30 LED/m strip, tuned by eye):
+  colours like the TV's own LEDs on with gain 4, the per-hue table, the camera calibration matrix
+  of that strip, LED black 1.4 / 1 / 0.85, dithering and the dark white point on, zones blend with
+  lamp corners. LED count and current limit keep the safe defaults (43 LEDs, 450 mA): set yours.
+  **An update from 0.50 keeps your saved settings**; *Strip → Defaults* (then *Save*) gives you
+  the new look, and also puts LED count / current back to the defaults, so set those again.
+  Your strip may differ: recalibrate with the phone page or adjust by eye.
+
+**The TV link**
+- If the TV stops streaming and drives the lamps with single Hue commands instead (it locks
+  itself into that mode when a stream is lost, e.g. the board lost power while the TV was
+  streaming, until the TV restarts), the strip **follows those commands** at the right
+  brightness instead of going dark; the page shows it with an orange dot ("Lamp commands",
+  "restart the TV for the stream"). See TROUBLESHOOTING section 3.
+- `stream.active` goes back to false after 10 s without a stream session, as on a Hue bridge.
+- The "stuck stream" reconnect tried in between is gone (it kept the TV from reconnecting).
+
+**Timing**
+- Defaults from a side-by-side eye test: no extra smoothing or rise limit (the TV's Hue data is
+  already smooth), 0.8 s fade when the picture goes black.
+
+**Memory and robustness**
+- The page asks the ESP nothing while its browser tab is hidden or minimised and refreshes at once
+  when you come back; fewer requests at page load (more free memory while the TV streams).
+- mbedTLS TLS layer built with a 2 KB outgoing record buffer: about 14 KB less per connection
+  (Hue DTLS and JointSpace).
+- A request, JointSpace read or Hue frame that cannot get memory answers "busy" / is skipped
+  instead of restarting the board; `/state` is built with far fewer JSON nodes.
+- Diagnosis: crash-counter reset, what ran at the lowest memory point, packed Hue capture for
+  the test tools.
+
+**Security** (from a code review)
+- The settings PIN also guards every WLED config URL (`/json/cfg.json` and similar), the
+  camera picture and the calibration results; cross-site reads are allowed only for the
+  companion page; a calibration upload is stored only after the PIN check.
+- Allocation failures are caught at every entry point; a new IP address after a Wi-Fi
+  reconnect makes the board restart so the TV finds the bridge again.
+
+**Page**
+- Everyday settings first, the rest under *Advanced*; old options removed; a colour-map view
+  that shows the bottom on the same scale as the sides; a security banner while the settings
+  PIN or the OTA lock is off; **LED usage** (equivalent hours per LED and colour) instead of
+  "wear".
+
 ## 0.50
 - **Calibration slots**: keep up to three named white balances on the board (e.g. day / night)
   and load one with a click (Settings → Camera calibration → Slots).
